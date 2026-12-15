@@ -1,0 +1,10 @@
+# секреты и локальное состояние
+.env
+max-video-bot/.env
+*.log
+__pycache__/
+*.pyc
+max-video-bot/tmp/
+cookies.txt
+tools/
+.venv/

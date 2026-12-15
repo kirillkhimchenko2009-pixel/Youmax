@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: max-video-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -X utf8 bot.py --webhook
+    healthCheckPath: /healthz
+    envVars:
+      - key: MAX_BOT_TOKEN
+        sync: false          # вписать в панели Render, в git не попадает
+      - key: PYTHON_VERSION
+        value: "3.13.0"
+      - key: WEBHOOK_PATH
+        value: /webhook
+      - key: MAX_VIDEO_MB
+        value: "240"
+      - key: WORK_DIR
+        value: tmp
+      - key: LOG_LEVEL
+        value: INFO

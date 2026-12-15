@@ -1,0 +1,582 @@
+"""Работа с yt-dlp: метаданные ролика и скачивание файла.
+
+yt-dlp вызывается как отдельный процесс — так бот не зависит от версии
+Python-пакета yt-dlp и подхватывает обновления CLI.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Sequence
+from urllib.parse import urlparse
+
+log = logging.getLogger(__name__)
+
+LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
+MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".ogg", ".wav"}
+MAX_VIDEO_MB = 240
+
+_SOURCE_RE = {
+    "youtube": re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I),
+    "vk": re.compile(r"(?:^|\.)(?:vk\.com|vk\.ru|vkvideo\.ru|vkvideo\.com)$", re.I),
+}
+
+
+def human_size(num: int | float) -> str:
+    value = float(num)
+    for unit in ("Б", "КБ", "МБ"):
+        if value < 1024:
+            return f"{int(value)} Б" if unit == "Б" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} ГБ"
+
+
+class DownloadError(RuntimeError):
+    """Ошибка скачивания; user_message можно показать пользователю."""
+
+    def __init__(self, user_message: str, details: str = "") -> None:
+        self.user_message = user_message
+        self.details = details
+        super().__init__(user_message or details)
+
+
+class SourceUnavailable(DownloadError):
+    """Источник недоступен: блокировка, приватное видео, гео-ограничение."""
+
+
+class BlockedError(SourceUnavailable):
+    """YouTube требует вход/капчу именно с этого IP — есть смысл менять маршрут."""
+
+
+class NetworkError(SourceUnavailable):
+    """Адрес недоступен: таймаут, обрыв TLS. Тоже повод сменить маршрут."""
+
+
+class TooLarge(DownloadError):
+    """Готовый файл превысил лимит платформы."""
+
+    def __init__(self, size: int, limit: int, *, kind: str = "файл") -> None:
+        self.size = size
+        self.limit = limit
+        super().__init__(f"{kind} {human_size(size)} больше лимита {human_size(limit)}")
+
+
+@dataclass
+class MediaInfo:
+    url: str
+    title: str
+    uploader: str = ""
+    duration: int = 0
+    thumbnail: str | None = None
+    heights: list[int] = field(default_factory=list)
+    view_count: int | None = None
+    is_live: bool = False
+    source: str = "other"
+    predicts_bytes: bool = True
+    video_id: str = ""
+    # Страница просмотра (для YouTube — watch?v=…): кнопка «Смотреть» ведёт туда,
+    # а не на youtu.be/… с меткой времени, которую прислал пользователь.
+    webpage_url: str | None = None
+    # Площадь обложки в пикселях — чтобы выбрать самый крупный вариант.
+    thumbnail_area: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.source or self.source == "other":
+            self.source = detect_source(self.url)
+
+    @property
+    def is_known(self) -> bool:
+        """Источник из списка YouTube/VK (для него есть отдельный UI)."""
+        return self.source in _SOURCE_RE
+
+    def estimated_bytes(self) -> int:
+        """Грубая оценка размера: опытная битрейтность по качеству и длительности."""
+        if not self.duration:
+            return 0
+        height = self.heights[0] if self.heights else 0
+        bitrate = 1.5 if height >= 1080 else 1.0 if height >= 720 else 0.6 if height >= 480 else 0.35
+        return int(self.duration * bitrate * 1024 * 1024 / 8)
+
+    def will_be_too_large(self, limit_mb: int = MAX_VIDEO_MB) -> bool:
+        return bool(self.duration) and self.estimated_bytes() > limit_mb * 1024 * 1024
+
+
+def _flat_entries(stdout: bytes) -> list[MediaInfo]:
+    """Разбирает flat-выдачу yt-dlp (поиск, микс) в список MediaInfo."""
+    try:
+        data = json.loads(stdout.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        return []
+    items: list[MediaInfo] = []
+    for entry in data.get("entries") or []:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        video_id = str(entry["id"])
+        thumbs = entry.get("thumbnails") or []
+        best = max(
+            (t for t in thumbs if t.get("url")),
+            key=lambda t: (t.get("width") or 0) * (t.get("height") or 0),
+            default=None,
+        )
+        thumb = (best or {}).get("url") or entry.get("thumbnail")
+        uploader = entry.get("channel") or entry.get("uploader") or ""
+        items.append(
+            MediaInfo(
+                url=f"https://www.youtube.com/watch?v={video_id}",
+                title=(entry.get("title") or "Без названия").strip(),
+                uploader=str(uploader).strip(),
+                duration=int(entry.get("duration") or 0),
+                thumbnail=thumb,
+                thumbnail_area=int((best or {}).get("width") or 0) * int((best or {}).get("height") or 0),
+                view_count=entry.get("view_count"),
+                is_live=bool(entry.get("is_live")),
+                source="youtube",
+                webpage_url=f"https://www.youtube.com/watch?v={video_id}",
+                video_id=video_id,
+                predicts_bytes=False,
+            )
+        )
+    return items
+
+
+def pick_thumbnail(data: dict) -> tuple[str | None, int]:
+    """Самый крупный вариант обложки из ответа yt-dlp.
+
+    yt-dlp отдаёт в thumbnail один вариант, а полный список — в thumbnails
+    (у YouTube это 120×90 … 1280×720 … 1920×1080). Берём вариант с наибольшей
+    площадью; при равенстве — тот, что стоит позже в списке (обычно это
+    «оригинальный» кадр). Возвращает (url, площадь в пикселях).
+    """
+    best_url: str | None = None
+    best_area = 0
+    for item in data.get("thumbnails") or []:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not url:
+            continue
+        width = int(item.get("width") or 0)
+        height = int(item.get("height") or 0)
+        area = width * height or 1  # без размеров — считаем самым маленьким
+        if area >= best_area:
+            best_url, best_area = str(url), area
+    if best_url is None and data.get("thumbnail"):
+        best_url = str(data["thumbnail"])
+    return best_url, (best_area if best_url else 0)
+
+
+def extract_link(text: str) -> str | None:
+    """Первая http(s)-ссылка из текста сообщения."""
+    match = LINK_RE.search(text or "")
+    if not match:
+        return None
+    return match.group(0).rstrip(".,;:!?)]»\"'")
+
+
+def detect_source(url: str) -> str:
+    host = (urlparse(url if "://" in url else f"https://{url}").hostname or "").lower()
+    for prefix in ("www.", "m.", "mobile."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+    for name, pattern in _SOURCE_RE.items():
+        if pattern.search(host):
+            return name
+    return "other"
+
+
+def format_selector(height: int | None, audio_only: bool = False) -> str:
+    """Селектор yt-dlp: сначала h264 (его MAX воспроизводит стабильнее), потом что угодно."""
+    if audio_only:
+        return "bestaudio/best"
+    if height:
+        return (
+            f"bv*[height<={height}][vcodec^=avc1]+ba[ext=m4a]/"
+            f"bv*[height<={height}]+ba/b[height<={height}]/b"
+        )
+    return "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b"
+
+
+class YtDlp:
+    """Обёртка над CLI yt-dlp."""
+
+    def __init__(
+        self,
+        binary: str = "yt-dlp",
+        *,
+        proxy: str | None = None,
+        proxy_pool: Sequence[str] | None = None,
+        cookies: str | None = None,
+        cookies_from_browser: str | None = None,
+        socket_timeout: int = 30,
+    ) -> None:
+        self.binary = binary
+        self.proxy = proxy
+        # Запасные маршруты на случай, когда YouTube блокирует основной адрес.
+        self.proxy_pool = [item for item in (proxy_pool or ()) if item]
+        self.cookies = cookies
+        self.cookies_from_browser = cookies_from_browser
+        self.socket_timeout = socket_timeout
+        # Функция video_id -> название: нужна, чтобы найти похожие, когда
+        # YouTube не отдаёт микс. Ставит bot.py при создании клиента.
+        self.search_fallback: Callable[[str], str | None] | None = None
+        # Маршрут, который сработал последним, и время его «поверки».
+        self._good_route: str | None = None
+        self._good_route_at: float = 0.0
+
+    def _routes(self) -> list[str | None]:
+        """Маршруты по порядку: основной прокси, запасные, затем прямой доступ.
+
+        YouTube блокирует IP выборочно и время от времени снимает блок, поэтому
+        одного адреса мало: первый прошедший маршрут запоминаем на 10 минут,
+        чтобы не перебирать заново на каждом ролике.
+        """
+        routes: list[str | None] = [self.proxy, *self.proxy_pool, None]
+        ordered: list[str | None] = []
+        for item in routes:
+            if item not in ordered:
+                ordered.append(item)
+        if self._good_route is not None and self._good_route in ordered:
+            ordered.remove(self._good_route)
+            ordered.insert(0, self._good_route)
+        return ordered
+
+    def _base_args(self, *, no_playlist: bool = True, proxy: str | None = None) -> list[str]:
+        """Общие аргументы CLI.
+
+        no_playlist=False нужен для целей, где URL сам является плейлистом
+        (микс RD<id> рекомендаций): с --no-playlist yt-dlp не раскрывает
+        плейлист и отдаёт пустую выдачу.
+        """
+        args = [
+            self.binary,
+            "--ignore-config",
+            "--no-color",
+            "--no-warnings",
+            "--socket-timeout",
+            str(self.socket_timeout),
+            "--retries",
+            "3",
+        ]
+        if no_playlist:
+            args.append("--no-playlist")
+        if proxy is None:
+            proxy = self.proxy
+        if proxy:
+            args += ["--proxy", proxy]
+        if self.cookies:
+            args += ["--cookies", self.cookies]
+        elif self.cookies_from_browser:
+            # YouTube требует войти («Sign in to confirm you're not a bot»);
+            # cookies авторизованного браузера снимают это требование.
+            args += ["--cookies-from-browser", self.cookies_from_browser]
+        return args
+
+    async def _run(self, url: str, extra: list[str], *, no_playlist: bool = True) -> bytes:
+        """Запуск yt-dlp с перебором маршрутов до первого успешного.
+
+        YouTube блокирует IP выборочно, поэтому «просит войти» — это повод
+        попробовать другой адрес, а не окончательный отказ. Ошибку отдаём
+        только когда не прошёл ни один маршрут, причём последнюю, самую
+        содержательную.
+        """
+        last: DownloadError | None = None
+        for route in self._routes():
+            args = [*self._base_args(no_playlist=no_playlist, proxy=route), *extra]
+            process = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await process.communicate()
+            if process.returncode == 0:
+                if route != self._good_route:
+                    log.info("Маршрут yt-dlp: %s", route or "прямое подключение")
+                    self._good_route = route
+                    self._good_route_at = time.monotonic()
+                return stdout
+            last = self._error(stderr.decode("utf-8", "replace"))
+            # Блок или сетевой сбой именно на этом адресе — повод попробовать
+            # следующий маршрут. Приватное видео и прочее смысла повторять нет.
+            if isinstance(last, (BlockedError, NetworkError)):
+                continue
+            raise last
+        raise last or SourceUnavailable("yt-dlp не смог получить данные.")
+
+    async def probe(self, url: str) -> MediaInfo:
+        """Метаданные без скачивания."""
+        stdout = await self._run(url, ["--dump-single-json", "--skip-download", url])
+        try:
+            data = json.loads(stdout.decode("utf-8", "replace"))
+        except json.JSONDecodeError as exc:
+            raise SourceUnavailable("Не удалось разобрать ответ yt-dlp", str(exc)) from exc
+
+        heights = sorted(
+            {
+                int(item["height"])
+                for item in data.get("formats") or []
+                if item.get("height") and item.get("vcodec") not in (None, "none")
+            },
+            reverse=True,
+        )
+        thumb_url, thumb_area = pick_thumbnail(data)
+        return MediaInfo(
+            url=url,
+            title=(data.get("title") or "Без названия").strip(),
+            uploader=(data.get("uploader") or data.get("channel") or "").strip(),
+            duration=int(data.get("duration") or 0),
+            thumbnail=thumb_url,
+            heights=heights,
+            view_count=data.get("view_count"),
+            is_live=bool(data.get("is_live") or data.get("live_status") == "is_live"),
+            source=detect_source(url),
+            video_id=str(data.get("id") or ""),
+            webpage_url=data.get("webpage_url") or None,
+            thumbnail_area=thumb_area,
+        )
+
+    async def search(self, query: str, limit: int = 6) -> list[MediaInfo]:
+        """Поиск на YouTube через yt-dlp (flat: без полной загрузки форматов)."""
+        query = " ".join((query or "").split())[:120]
+        if not query:
+            return []
+        target = f"ytsearch{limit}:{query}"
+        try:
+            stdout = await asyncio.wait_for(
+                self._run(target, ["--flat-playlist", "--dump-single-json", "--skip-download", target]),
+                timeout=90,
+            )
+        except asyncio.TimeoutError:
+            raise SourceUnavailable("Поиск не успел ответить. Попробуйте позже.") from None
+        return _flat_entries(stdout)
+
+    async def recommendations(self, video_id: str, limit: int = 8) -> list[MediaInfo]:
+        """Похожие видео: YouTube-микс RD<id> отдаёт ленту рекомендаций.
+
+        Микс отдаёт не каждый ролик (YouTube подмешивает «Sign in to confirm
+        you're not a bot»), поэтому если он пуст — подбираем по словам из
+        названия ролика: для пользователя это всё равно лента рекомендаций.
+        """
+        if not video_id:
+            return []
+        items = await self._mix(video_id, limit)
+        if items or self.search_fallback is None:
+            return items
+        return await self._similar_by_title(video_id, limit)
+
+    async def _similar_by_title(self, video_id: str, limit: int) -> list[MediaInfo]:
+        """Резерв для «Похожих»: обычный поиск по словам названия ролика."""
+        title = self.search_fallback(video_id) or ""
+        words = [word.strip(".,!?()[]\"'") for word in title.split()]
+        words = [word for word in words if len(word) > 2][:6]
+        if not words:
+            return []
+        try:
+            return await self.search(" ".join(words), limit=limit)
+        except DownloadError:
+            return []
+
+    async def _mix(self, video_id: str, limit: int) -> list[MediaInfo]:
+        target = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+        try:
+            # Микс RD* — это плейлист: с --no-playlist yt-dlp его не раскрывает
+            # и отдаёт пустую выдачу.
+            stdout = await asyncio.wait_for(
+                self._run(
+                    target,
+                    ["--flat-playlist", "--dump-single-json", "--skip-download",
+                     "--playlist-end", str(limit + 1), target],
+                    no_playlist=False,
+                ),
+                timeout=90,
+            )
+        except asyncio.TimeoutError:
+            return []
+        except DownloadError as exc:
+            log.info("Рекомендации недоступны: %s", str(exc)[:120])
+            return []
+        items = _flat_entries(stdout)
+        # Микс начинается с самого ролика — его в ленте не показываем.
+        return [item for item in items if item.video_id != video_id][:limit]
+
+    async def download(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        height: int | None = None,
+        max_bytes: int,
+        audio_only: bool = False,
+        progress: Callable[[float], None] | None = None,
+    ) -> Path:
+        """Скачать файл в dest и вернуть путь. Бросает TooLarge при превышении max_bytes."""
+        dest.mkdir(parents=True, exist_ok=True)
+        last: DownloadError | None = None
+        for route in self._routes():
+            try:
+                return await self._download_via(
+                    url, dest, route,
+                    height=height, max_bytes=max_bytes, audio_only=audio_only, progress=progress,
+                )
+            except BlockedError as exc:
+                # Этот IP YouTube отказывается обслуживать — пробуем следующий.
+                last = exc
+                log.info("Маршрут %s заблокирован, пробую запасной", route or "прямое подключение")
+                for leftover in dest.glob("*"):
+                    leftover.unlink(missing_ok=True)
+        raise last or SourceUnavailable("Не удалось скачать видео.")
+
+    async def _download_via(
+        self,
+        url: str,
+        dest: Path,
+        route: str | None,
+        *,
+        height: int | None,
+        max_bytes: int,
+        audio_only: bool,
+        progress: Callable[[float], None] | None,
+    ) -> Path:
+        args = [
+            *self._base_args(proxy=route),
+            "--newline",
+            "--no-part",
+            "-f",
+            format_selector(height, audio_only),
+            "-o",
+            str(dest / "%(id)s.%(ext)s"),
+        ]
+        if audio_only:
+            args += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
+        else:
+            args += ["--merge-output-format", "mp4", "--remux-video", "mp4"]
+        args.append(url)
+
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        assert process.stdout is not None
+        tail: list[str] = []
+        try:
+            while True:
+                raw = await process.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", "replace").strip()
+                if line:
+                    tail.append(line)
+                    del tail[:-20]
+                match = PERCENT_RE.search(line)
+                if match and progress:
+                    progress(float(match.group(1).replace(",", ".")))
+            code = await process.wait()
+        except asyncio.CancelledError:
+            process.kill()
+            await process.wait()
+            raise
+
+        if code != 0:
+            raise self._error("\n".join(tail))
+
+        files = [
+            item for item in dest.iterdir()
+            if item.is_file() and item.suffix.lower() in MEDIA_SUFFIXES
+        ]
+        if not files:
+            raise SourceUnavailable("yt-dlp не создал файл")
+        path = max(files, key=lambda item: item.stat().st_mtime)
+        size = path.stat().st_size
+        if size == 0:
+            raise SourceUnavailable("Получился пустой файл")
+        if max_bytes and size > max_bytes:
+            if audio_only:
+                # Аудио всегда уходит как аудио-вложение: больше лимита MAX не примет.
+                raise TooLarge(size, max_bytes, kind="аудио")
+            # Видео сверх лимита не ошибка: бот отправит его обычным файлом.
+            log.info("Видео больше лимита (%s > %s) — отправим файлом", human_size(size), human_size(max_bytes))
+        log.info("Скачано %s (%s)", path.name, human_size(size))
+        return path
+
+    def _error(self, output: str) -> DownloadError:
+        """Переводит типовые ошибки yt-dlp в понятный пользователю текст.
+
+        Порядок проверок важен: приватное видео тоже просит «войти», а
+        гео-блокировка часто приходит вместе с текстом про страну — поэтому
+        более конкретные случаи разбираем раньше общих.
+        """
+        text = (output or "").lower()
+        if (
+            "ssl" in text and ("unexpected_eof" in text or "handshake" in text)
+            or "timed out" in text
+            or "connection reset" in text
+            or "temporary failure in name resolution" in text
+            or "unable to download api page" in text
+            or "failed to resolve" in text
+        ):
+            return NetworkError(
+                "Не удалось подключиться к YouTube. Попробуйте позже — бот сам "
+                "перебирает прокси, и соединение может восстановиться.",
+                output,
+            )
+        if "sign in to confirm" in text or "not a bot" in text or "cookies" in text and "confirm" in text:
+            return BlockedError(
+                "YouTube просит войти в аккаунт: «подтвердите, что вы не робот». "
+                "Нужны cookies авторизованного аккаунта — укажите COOKIES_FROM_BROWSER "
+                "(например, firefox) или COOKIES_FILE с cookies.txt.",
+                output,
+            )
+        if "requested format is not available" in text:
+            return SourceUnavailable("Выбранное качество недоступно — попробуйте другое.", output)
+        if "private video" in text or "is private" in text:
+            return SourceUnavailable(
+                "Видео приватное: его видит только автор и приглашённые. "
+                "Файлом прислать не получится — попросите у автора доступ или другую ссылку.",
+                output,
+            )
+        if "members-only" in text or "join this channel" in text:
+            return SourceUnavailable(
+                "Видео доступно только участникам канала (спонсорам). Файлом прислать не получится.",
+                output,
+            )
+        if "age" in text and ("restricted" in text or "confirm your age" in text):
+            return SourceUnavailable(
+                "Видео с возрастным ограничением — YouTube требует вход в аккаунт. "
+                "Нужны cookies (COOKIES_FILE) или откройте видео по ссылке.",
+                output,
+            )
+        if (
+            "available in your country" in text
+            or "not available in this country" in text
+            or "geo" in text and "restrict" in text
+            or "geo-restricted" in text
+        ):
+            return SourceUnavailable(
+                "Видео заблокировано в регионе сервера бота (гео-ограничение). "
+                "Откройте его по ссылке — в вашем регионе оно может работать.",
+                output,
+            )
+        if "live event will begin" in text or "premieres in" in text:
+            return SourceUnavailable("Премьера или эфир ещё не начались — попробуйте позже.", output)
+        if "login" in text or "sign in" in text:
+            return SourceUnavailable("Видео требует входа в аккаунт — без cookies доступно только по ссылке.", output)
+        if "unsupported" in text and "url" in text:
+            return SourceUnavailable("Для этой ссылки нет видео или это не поддерживаемый сайт.", output)
+        if "is not a valid url" in text:
+            return SourceUnavailable("Это не похоже на ссылку на видео.", output)
+        if "video unavailable" in text or "not found" in text or "does not exist" in text:
+            return SourceUnavailable("Видео недоступно: удалено, скрыто или ссылка неверна.", output)
+        if "unsupported url" in text:
+            return SourceUnavailable("Этот сайт не поддерживается.", output)
+        if "timed out" in text or "timeout" in text:
+            return SourceUnavailable("Источник не ответил вовремя — попробуйте ещё раз.", output)
+        log.warning("yt-dlp: %s", output[-1500:])
+        return SourceUnavailable("Не удалось скачать видео. Попробуйте позже.", output)
+

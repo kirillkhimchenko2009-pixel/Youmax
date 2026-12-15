@@ -1,0 +1,1105 @@
+"""Бот для мессенджера MAX: присылает видео из YouTube и VK прямо в чат.
+
+Запуск:  python bot.py            # Long Polling (для разработки)
+         python bot.py --webhook  # Webhook (для production)
+         python bot.py --check    # проверить токен и выйти
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import html
+import logging
+import os
+import re
+import shutil
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from urllib.parse import parse_qs, unquote, urlparse
+
+import httpx
+
+from downloader import (
+    DownloadError,
+    MediaInfo,
+    TooLarge,
+    YtDlp,
+    detect_source,
+    extract_link,
+    human_size,
+)
+from maxapi import MaxApiError, MaxClient
+
+log = logging.getLogger("maxbot")
+
+TEXT_LIMIT = 4000
+SESSION_TTL = 3 * 3600
+# Сколько роликов показывать в ленте рекомендаций и в результатах поиска.
+RECOMMENDATIONS = 8
+SEARCH_RESULTS = 8
+SESSION_LIMIT = 500
+QUALITIES = (1080, 720, 480, 360, 240)
+# Обложку просим у YouTube в самом крупном размере; остальные — запасные варианты.
+YT_THUMB_MAX = "https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+YT_THUMB_FALLBACKS = (
+    "https://i.ytimg.com/vi/{video_id}/sddefault.jpg",
+    "https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+)
+# Минимальная площадь обложки (пиксели), ниже которой считаем её «маленькой».
+THUMB_MIN_AREA = 640 * 480
+# Предел длины подписи к обложке: в MAX это текст сообщения с картинкой.
+COVER_CAPTION_LIMIT = 1024
+# Плашка прогресса: одно сообщение, не чаще раза в PROGRESS_INTERVAL секунд.
+PROGRESS_INTERVAL = 4.0
+PROGRESS_STEP = 20.0
+
+HINT_TEXT = (
+    "Не вижу ссылки 🤔\n\n"
+    "• пришлите <b>ссылку</b> — https://youtu.be/…, https://vk.com/video… — скачаю файлом\n"
+    "• напишите <b>название</b> — найду ролики на YouTube и покажу лентой"
+)
+
+
+# --- настройки ------------------------------------------------------------
+
+
+def load_dotenv(path: str | None = None) -> None:
+    """Минимальный парсер .env, чтобы не тянуть python-dotenv."""
+    file = Path(path) if path else Path(__file__).with_name(".env")
+    if not file.is_file():
+        return
+    for raw in file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip('\"').strip("'"))
+
+
+def _env(name: str, default: str | None = None) -> str | None:
+    value = os.environ.get(name)
+    return value if value not in (None, "") else default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(_env(name) or default)
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class Settings:
+    token: str
+    max_video_mb: int = 240
+    max_audio_mb: int = 250
+    concurrency: int = 2
+    work_dir: Path = Path("tmp")
+    ytdlp: str = "yt-dlp"
+    proxy: str | None = None
+    # Запасные прокси через запятую: YouTube блокирует IP выборочно и со
+    # временем снимает блок, поэтому бот пробует их по очереди.
+    proxy_pool: tuple[str, ...] = ()
+    cookies: str | None = None
+    cookies_from_browser: str | None = None
+    api_proxy: str | None = None
+    api_ca_bundle: str | None = None
+    webhook_path: str = "/webhook"
+    webhook_host: str = "0.0.0.0"
+    webhook_port: int = 8080
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        token = _env("MAX_BOT_TOKEN")
+        if not token:
+            raise SystemExit("Не задан MAX_BOT_TOKEN — заполните .env (см. .env.example)")
+        return cls(
+            token=token,
+            max_video_mb=_env_int("MAX_VIDEO_MB", 240),
+            max_audio_mb=_env_int("MAX_AUDIO_MB", 250),
+            concurrency=max(1, _env_int("DOWNLOAD_CONCURRENCY", 2)),
+            work_dir=Path(_env("WORK_DIR", "tmp")),
+            ytdlp=_env("YTDLP_BIN", "yt-dlp") or "yt-dlp",
+            proxy=_env("YTDLP_PROXY"),
+            proxy_pool=tuple(
+                item.strip()
+                for item in (_env("YTDLP_PROXY_POOL") or "").split(",")
+                if item.strip()
+            ),
+            cookies=_env("COOKIES_FILE"),
+            cookies_from_browser=_env("COOKIES_FROM_BROWSER"),
+            api_proxy=_env("MAX_API_PROXY"),
+            api_ca_bundle=_env("MAX_API_CA_BUNDLE"),
+            webhook_path=_env("WEBHOOK_PATH", "/webhook") or "/webhook",
+            webhook_host=_env("WEBHOOK_HOST", "0.0.0.0") or "0.0.0.0",
+            # Render (и другие хостинги) передают порт в PORT.
+            webhook_port=_env_int("PORT", _env_int("WEBHOOK_PORT", 8080)),
+        )
+
+
+# --- форматирование -------------------------------------------------------
+
+
+def human_duration(seconds: int | None) -> str:
+    total = int(seconds or 0)
+    if total <= 0:
+        return ""
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def human_views(count: int | None) -> str:
+    if not count:
+        return ""
+    if count >= 1_000_000_000:
+        return f"{count / 1_000_000_000:.1f} млрд просмотров"
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f} млн просмотров"
+    if count >= 1_000:
+        return f"{count / 1_000:.0f} тыс. просмотров"
+    return f"{count} просмотров"
+
+
+def pick_heights(heights: Sequence[int], limit: int = 4) -> list[int]:
+    suitable = sorted({int(item) for item in heights if 240 <= int(item) <= 1440}, reverse=True)
+    return suitable[:limit]
+
+
+def youtube_video_id(url: str) -> str | None:
+    """ID ролика YouTube из любой формы ссылки: watch, youtu.be, shorts, embed, live."""
+    if detect_source(url) != "youtube":
+        return None
+    parsed = urlparse(url if "://" in url else f"https://{url}")
+    host = (parsed.hostname or "").lower()
+    if host.endswith("youtu.be"):
+        candidate = parsed.path.strip("/").split("/")[0]
+        return candidate or None
+    query_id = (parse_qs(parsed.query).get("v") or [""])[0]
+    if query_id:
+        return query_id
+    parts = [part for part in parsed.path.split("/") if part]
+    # /shorts/<id>, /embed/<id>, /live/<id>, /v/<id>
+    if len(parts) >= 2 and parts[0] in {"shorts", "embed", "live", "v"}:
+        return parts[1]
+    return None
+
+
+def watch_url(session: "Session") -> str:
+    """Страница просмотра для кнопки «Смотреть»: у YouTube — канонический watch?v=…"""
+    info = session.info
+    if info.source == "youtube":
+        video_id = youtube_video_id(info.webpage_url or session.url)
+        if video_id:
+            return f"https://www.youtube.com/watch?v={video_id}"
+    return info.webpage_url or session.url
+
+
+def original_url(session: "Session") -> str:
+    """«Оригинал» — ровно та ссылка, которую прислал пользователь."""
+    return session.url
+
+
+def cover_urls(info: MediaInfo) -> list[str]:
+    """Варианты обложки от самого крупного к запасным.
+
+    yt-dlp уже отдаёт лучший найденный вариант (thumbnail, см. pick_thumbnail),
+    но у YouTube известны прямые адреса по ID ролика: maxresdefault — 1280×720
+    (у части роликов 1920×1080). Если maxres у ролика нет, YouTube вернёт 404
+    и бот попробует следующий вариант. Крупный вариант от yt-dlp ставим первым,
+    если он больше maxresdefault.
+    """
+    urls: list[str] = []
+    video_id = youtube_video_id(info.webpage_url or info.url)
+    maxres = YT_THUMB_MAX.format(video_id=video_id) if video_id else None
+    # 1280×720 — площадь maxresdefault; если yt-dlp нашёл вариант крупнее, он идёт первым.
+    if info.thumbnail and info.thumbnail_area > 1280 * 720:
+        urls.append(info.thumbnail)
+    if maxres:
+        urls.append(maxres)
+    if info.thumbnail:
+        urls.append(info.thumbnail)
+    if video_id:
+        urls.extend(template.format(video_id=video_id) for template in YT_THUMB_FALLBACKS)
+    # Убираем дубликаты, сохраняя порядок.
+    return list(dict.fromkeys(urls))
+
+
+def cover_caption(session: "Session") -> str:
+    """Короткая подпись к обложке: название и канал."""
+    info = session.info
+    parts = [f"<b>{html.escape(info.title)}</b>"]
+    if info.uploader:
+        parts.append(html.escape(info.uploader))
+    return fit_lines(parts, COVER_CAPTION_LIMIT)
+
+
+def cover_attachment(url: str) -> dict[str, Any]:
+    """Вложение-картинка по ссылке: MAX сам скачает её по payload.url."""
+    return {"type": "image", "payload": {"url": url}}
+
+
+def start_text(max_mb: int) -> str:
+    return (
+        "👋 <b>Привет!</b>\n\n"
+        "Пришлите <b>ссылку на видео</b> — скачаю и отправлю файлом прямо в чат.\n"
+        "Или напишите <b>название</b> — найду его на YouTube и покажу лентой.\n\n"
+        "• <b>YouTube</b> — youtube.com, youtu.be, Shorts\n"
+        "• <b>VK Видео</b> — vk.com/video…, vkvideo.ru\n"
+        "• другие сайты — если yt-dlp умеет их скачивать\n\n"
+        f"Лимит MAX — {max_mb} МБ на видео. Длинный ролик в высоком качестве может не поместиться — "
+        "тогда выберите качество ниже."
+    )
+
+
+def hint_keyboard() -> list[list[dict[str, Any]]]:
+    return [[
+        {"type": "callback", "text": "🔍 Поиск по названию", "payload": "search"},
+        {"type": "link", "text": "📺 VK Видео", "url": "https://vkvideo.ru"},
+    ]]
+
+
+def build_card(session: "Session", limit_mb: int = 240) -> tuple[str, list[list[dict[str, Any]]]]:
+    """Текст карточки и клавиатура.
+
+    Карточка — обычное сообщение бота: название, канал, длительность, просмотры
+    и кнопки. Плеера в MAX нет, поэтому «Смотреть» ведёт на watch-страницу
+    YouTube, а качества скачивают ролик и присылают его файлом в чат.
+    """
+    info = session.info
+    lines = [f"<b>{html.escape(info.title)}</b>"]
+    if info.uploader:
+        lines.append(f"📺 {html.escape(info.uploader)}")
+    meta = [
+        html.escape(value)
+        for value in (human_duration(info.duration), human_views(info.view_count))
+        if value
+    ]
+    if meta:
+        lines.append(" · ".join(meta))
+    if info.is_live:
+        lines.append("🔴 Прямой эфир — скачивание может не сработать")
+
+    heights = pick_heights(info.heights)
+    if heights:
+        lines.extend(["", "Выберите качество — пришлю видео файлом:"])
+    else:
+        lines.extend(["", "Пришлю лучшее доступное качество:"])
+
+    if info.will_be_too_large(limit_mb):
+        lines.extend([
+            "",
+            f"⚠️ Видео длинное: в высоком качестве файл может превысить {limit_mb} МБ.",
+            "Если так выйдет — пришлю в меньшем качестве.",
+        ])
+
+    rows: list[list[dict[str, Any]]] = []
+    buttons = [
+        {"type": "callback", "text": f"📥 {height}p", "payload": f"dl|{session.sid}|{height}"}
+        for height in heights
+    ]
+    rows.extend(buttons[index:index + 3] for index in range(0, len(buttons), 3))
+    if not buttons:
+        rows.append([{"type": "callback", "text": "📥 Скачать", "payload": f"dl|{session.sid}"}])
+    rows.append([
+        {"type": "callback", "text": "🎵 Только звук", "payload": f"au|{session.sid}"},
+        {"type": "callback", "text": "🎬 Похожие", "payload": f"rel|{session.sid}"},
+    ])
+    if not session.info.is_known:
+        rows.append([
+            {"type": "callback", "text": "⬅️ Другая ссылка", "payload": "home"},
+            {"type": "callback", "text": "ℹ️ Помощь", "payload": "help"},
+        ])
+    return fit_lines(lines), rows
+
+
+def build_caption(session: "Session") -> str:
+    info = session.info
+    meta = [value for value in (info.uploader, human_duration(info.duration)) if value]
+    caption = f"<b>{html.escape(info.title)}</b>"
+    if meta:
+        caption += "\n" + html.escape(" · ".join(meta))
+    return caption[:TEXT_LIMIT]
+
+
+def _mime_for(path: "Path", audio: bool) -> str:
+    """MIME по расширению: MAX принимает file с любым типом, но лучше точный."""
+    if audio:
+        return "audio/mpeg"
+    suffix = path.suffix.lower()
+    return {
+        ".mp4": "video/mp4",
+        ".m4v": "video/mp4",
+        ".mkv": "video/x-matroska",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+        ".avi": "video/x-msvideo",
+    }.get(suffix, "application/octet-stream")
+
+
+def _cut_html(text: str, limit: int) -> str:
+    """Обрезает текст, не разрывая HTML-теги и сущности.
+
+    Простая обрезка по символам может оставить на конце «<i>» или «&quo» —
+    MAX такое не переварит. Поэтому режем по последней закрытой метке
+    и отбрасываем хвост, если это незакрытая сущность.
+    """
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    # Убираем незакрытый тег в конце (например «<a href="https://ex...»).
+    head = re.sub(r"<[^<>]*$", "", head)
+    # Убираем незакрытую HTML-сущность («&quot» вместо «&quot;»).
+    head = re.sub(r"&[a-zA-Z#0-9]*$", "", head)
+    return head
+
+
+def safe_url(url: str) -> str:
+    """Адрес для атрибута href: только http(s) и без символов, рвущих HTML."""
+    cleaned = (url or "").strip().replace('"', "%22").replace("<", "%3C").replace(">", "%3E")
+    return cleaned if cleaned.startswith(("http://", "https://")) else ""
+
+
+def fit_lines(lines: Sequence[str], limit: int = TEXT_LIMIT) -> str:
+    """Склеивает строки в текст не длиннее limit, не разрывая HTML-теги.
+
+    Обрезка идёт по границам строк, поэтому теги внутри каждой строки
+    остаются целыми; слишком длинная одиночная строка обрезается аккуратно,
+    до последней закрытой метки.
+    """
+    kept: list[str] = []
+    used = 0
+    for line in lines:
+        extra = len(line) + (1 if kept else 0)
+        if used + extra > limit:
+            room = limit - used - (1 if kept else 0)
+            if room > 0:
+                kept.append(_cut_html(line, room))
+            break
+        kept.append(line)
+        used += extra
+    return "\n".join(kept)
+
+
+def resolve_target(message: Mapping[str, Any]) -> dict[str, int]:
+    """Куда отвечать: chat_id для чатов и каналов, user_id для диалога."""
+    recipient = message.get("recipient") or {}
+    if recipient.get("chat_id") is not None:
+        return {"chat_id": int(recipient["chat_id"])}
+    if recipient.get("user_id") is not None:
+        return {"user_id": int(recipient["user_id"])}
+    sender = message.get("sender") or {}
+    return {"user_id": int(sender.get("user_id") or 0)}
+
+
+@dataclass
+class Session:
+    sid: str
+    url: str
+    info: MediaInfo
+    created: float
+
+
+# --- бот ------------------------------------------------------------------
+
+
+class VideoBot:
+    def __init__(self, api: MaxClient, ytdlp: YtDlp, settings: Settings) -> None:
+        self._api = api
+        self._ytdlp = ytdlp
+        self._settings = settings
+        self._sessions: dict[str, Session] = {}
+        # Названия по video_id — резерв для «Похожих», когда YouTube не отдаёт микс.
+        self._titles: dict[str, str] = {}
+        self._ytdlp.search_fallback = self._titles.get
+        self._semaphore = asyncio.Semaphore(settings.concurrency)
+        self._tasks: set[asyncio.Task[Any]] = set()
+
+    # --- события -----------------------------------------------------------
+
+    async def handle_update(self, update: Mapping[str, Any]) -> None:
+        kind = update.get("update_type")
+        try:
+            if kind == "message_created":
+                await self._on_message(update.get("message") or {})
+            elif kind == "message_callback":
+                await self._on_callback(update)
+            elif kind == "bot_started":
+                user = update.get("user") or {}
+                target = {"chat_id": update["chat_id"]} if update.get("chat_id") else {"user_id": user.get("user_id")}
+                if not (target.get("chat_id") or target.get("user_id")):
+                    return
+                # Мини-приложение передаёт ссылку через ?start=<url> — сразу
+                # показываем карточку, чтобы не заставлять вставлять её руками.
+                payload = str(update.get("payload") or "").strip()
+                link = extract_link(unquote(payload)) if payload else ""
+                if link:
+                    await self._show_card(target, link)
+                else:
+                    await self._send_start(target)
+        except MaxApiError as exc:
+            log.warning("MAX API отказал: %s", exc)
+        except Exception:
+            log.exception("Не удалось обработать обновление %s", kind)
+
+    async def _on_message(self, message: Mapping[str, Any]) -> None:
+        text = ((message.get("body") or {}).get("text") or "").strip()
+        sender = message.get("sender") or {}
+        if sender.get("is_bot") or not text:
+            return
+        target = resolve_target(message)
+        command = text.split(maxsplit=1)[0].lower().split("@")[0]
+        if command in {"/start", "/help"}:
+            await self._send_start(target)
+            return
+        link = extract_link(text)
+        if not link:
+            # Текст без ссылки — это запрос: ищем по названию и показываем лентой.
+            await self._search(target, text)
+            return
+        await self._show_card(target, link)
+
+    async def _on_callback(self, update: Mapping[str, Any]) -> None:
+        callback = update.get("callback") or {}
+        payload = str(callback.get("payload") or "")
+        message = update.get("message") or {}
+        message_id = (message.get("body") or {}).get("mid")
+        if message:
+            target = resolve_target(message)
+        else:
+            target = {"user_id": int((callback.get("user") or {}).get("user_id") or 0)}
+        if not target.get("chat_id") and not target.get("user_id"):
+            return
+        callback_id = str(callback.get("callback_id") or "")
+        if callback_id:
+            with contextlib.suppress(MaxApiError):
+                await self._api.answer_callback(callback_id, notification="Принято")
+
+        parts = payload.split("|")
+        action = parts[0]
+        sid = parts[1] if len(parts) > 1 else ""
+        value = parts[2] if len(parts) > 2 else None
+        if action == "search":
+            await self._api.send_message(
+                **target,
+                text="🔍 <b>Поиск по названию</b>\n\nНапишите название видео — покажу ленту результатов.",
+                keyboard=[[{"type": "callback", "text": "⬅️ Назад", "payload": "home"}]],
+            )
+            return
+        if action == "home":
+            await self._send_start(target)
+            return
+        if action == "help":
+            await self._api.send_message(**target, text=HINT_TEXT, keyboard=hint_keyboard())
+            return
+        session = self._sessions.get(sid)
+        if session is None:
+            await self._api.send_message(**target, text="Сессия устарела — пришлите ссылку ещё раз.")
+            return
+
+        if action == "menu":
+            await self._send_card(target, session)
+        elif action == "rel":
+            await self._send_recommendations(target, session)
+        elif action == "dl":
+            height = int(value) if value and value.isdigit() else None
+            if height is None:
+                # Кнопка-цифра в ленте: сообщение ленты не редактируем,
+                # прогресс и файл приходят отдельными сообщениями.
+                message_id = None
+            self._spawn(self._run_job(target, message_id, session, height=height, audio=False))
+        elif action == "au":
+            self._spawn(self._run_job(target, message_id, session, height=None, audio=True))
+        else:
+            log.info("Неизвестное действие кнопки: %s", payload)
+
+    # --- карточка видео ----------------------------------------------------
+
+    async def _show_card(self, target: dict[str, int], link: str) -> None:
+        try:
+            info = await asyncio.wait_for(self._ytdlp.probe(link), timeout=120)
+        except asyncio.TimeoutError:
+            await self._api.send_message(
+                **target,
+                text="Источник слишком долго отвечает. Попробуйте позже.",
+                keyboard=[[{"type": "link", "text": "🔗 Открыть ссылку", "url": link}]],
+            )
+            return
+        except DownloadError as exc:
+            # Приватное, удалённое, гео-заблокированное видео и т.п.: метаданных
+            # нет, но ссылку показать можно — пользователь откроет её сам.
+            log.info("Не удалось получить метаданные: %s", exc.details or exc)
+            await self._send_unavailable(target, link, exc.user_message)
+            return
+        if info.video_id and info.title:
+            self._titles[info.video_id] = info.title
+        session = self._new_session(link, info)
+        await self._send_card(target, session)
+
+    async def _send_unavailable(self, target: dict[str, int], link: str, reason: str) -> None:
+        """Fallback, когда карточку собрать не из чего.
+
+        Бот не может показать видео, которое yt-dlp не видит (приватное,
+        удалённое, гео-блокировка, «подтвердите, что вы не робот»), поэтому
+        честно объясняет причину и даёт ссылку, чтобы открыть ролик вручную.
+        """
+        text = (
+            f"😔 {html.escape(reason)}\n\n"
+            "Карточку с качествами показать не могу, но ссылку оставлю — "
+            "откройте видео в браузере или приложении YouTube."
+        )
+        keyboard = [[
+            {"type": "callback", "text": "⬅️ Другая ссылка", "payload": "home"},
+            {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
+        ]]
+        await self._api.send_message(**target, text=text[:TEXT_LIMIT], keyboard=keyboard)
+
+    async def _send_card(self, target: dict[str, int], session: Session) -> None:
+        """Обложка отдельным сообщением, затем карточка с кнопками.
+
+        В MAX нет плеера и iframe, поэтому «YouTube в чате» собирается из
+        стандартных вложений: картинка-обложка (payload.url) + текст карточки
+        + inline_keyboard. Обложка идёт первым сообщением, чтобы карточка с
+        кнопками всегда была последней и её удобно было нажимать.
+        """
+        await self._send_cover(target, session)
+        text, keyboard = build_card(session, self._settings.max_video_mb)
+        try:
+            await self._api.send_message(**target, text=text, keyboard=keyboard)
+        except MaxApiError as exc:
+            log.warning("Карточка не отправилась: %s", exc)
+            # Последний шанс: хотя бы ссылка, чтобы пользователь не остался без ответа.
+            await self._api.send_message(
+                **target,
+                text=f"😔 Не удалось показать карточку. Откройте видео по ссылке: {html.escape(watch_url(session))}",
+            )
+
+    async def _send_cover(self, target: dict[str, int], session: Session) -> bool:
+        """Отправить обложку максимального разрешения отдельным image-вложением.
+
+        MAX скачивает картинку по payload.url сам. Если самый крупный вариант
+        недоступен (у YouTube maxresdefault есть не для всех роликов), пробуем
+        следующие; если не вышло ничего — просто не шлём обложку, карточка
+        от этого не страдает.
+        """
+        for url in cover_urls(session.info):
+            try:
+                await self._api.send_message(
+                    **target,
+                    text=cover_caption(session),
+                    attachments=[cover_attachment(url)],
+                )
+                return True
+            except MaxApiError as exc:
+                log.info("Обложка %s не принята (%s), пробую следующую", url, exc)
+        return False
+
+    # --- скачивание и отправка ---------------------------------------------
+
+    async def _run_job(
+        self,
+        target: dict[str, int],
+        message_id: str | None,
+        session: Session,
+        *,
+        height: int | None,
+        audio: bool,
+    ) -> None:
+        label = "аудио" if audio else (f"{height}p" if height else "лучшее качество")
+        work = self._settings.work_dir / uuid.uuid4().hex
+        work.mkdir(parents=True, exist_ok=True)
+        try:
+            await self._safe_render(target, message_id, f"⏳ Скачиваю {label}…")
+            async with self._semaphore:
+                path = await self._fetch(session, work, target, message_id, label, height=height, audio=audio)
+            size = path.stat().st_size
+            too_big = not audio and size > self._settings.max_video_mb * 1024 * 1024
+            kind = "audio" if audio else ("file" if too_big else "video")
+            await self._safe_render(
+                target, message_id,
+                f"📤 Отправляю {'файлом' if too_big else 'в MAX'} · {human_size(size)}…",
+            )
+            token = await self._api.upload(kind, path, _mime_for(path, audio))
+            attachment = [{"type": kind, "payload": {"token": token, "name": path.name}}]
+            keyboard = [[
+                {"type": "callback", "text": "🔁 Другое качество", "payload": f"menu|{session.sid}"},
+                {"type": "callback", "text": "🎬 Похожие", "payload": f"rel|{session.sid}"},
+            ]]
+            await self._send_attachment_waiting(
+                target, message_id, session, attachment, keyboard,
+            )
+        except TooLarge as exc:
+            log.info("Файл не влез: %s", exc)
+            await self._safe_render(
+                target, message_id,
+                f"😔 Файл больше {self._settings.max_video_mb} МБ — столько MAX не принимает.\n"
+                "Выберите качество ниже или откройте видео по ссылке.",
+                keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
+            )
+        except DownloadError as exc:
+            log.info("Ошибка скачивания: %s", exc.details or exc)
+            await self._safe_render(
+                target, message_id, f"❌ {html.escape(exc.user_message)}",
+                keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
+            )
+        except MaxApiError as exc:
+            log.warning("MAX не принял файл: %s", exc)
+            await self._safe_render(
+                target, message_id,
+                "❌ MAX отклонил загрузку файла. Попробуйте другое качество или позже.",
+                keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Неожиданная ошибка при скачивании")
+            await self._safe_render(
+                target, message_id, "❌ Что-то пошло не так. Попробуйте ещё раз.",
+                keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
+            )
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    async def _send_attachment_waiting(
+        self,
+        target: dict[str, int],
+        message_id: str | None,
+        session: Session,
+        attachment: Sequence[Mapping[str, Any]],
+        keyboard: Sequence[Sequence[Mapping[str, Any]]],
+    ) -> None:
+        """Отправить вложение, дождавшись обработки файла на стороне MAX.
+
+        MAX кладёт загруженный файл в очередь обработки и на сообщение с ещё
+        не готовым вложением отвечает 400 attachment.not.ready. Раньше это
+        выглядело для пользователя как «MAX отклонил загрузку файла», хотя
+        файл загружен успешно — просто не дошёл конвейер.
+        """
+        kind = attachment[0]["type"]
+        token = attachment[0]["payload"]["token"]
+        text = build_caption(session)
+        try:
+            await self._api.send_attachment(
+                kind, token, text=text, keyboard=keyboard, **target,
+            )
+            if message_id:
+                # Черновик с прогрессом больше не нужен — убираем подпись.
+                with contextlib.suppress(MaxApiError):
+                    await self._api.edit_message(message_id, text="✅ Готово")
+            return
+        except MaxApiError as exc:
+            if exc.code != "attachment.not.ready":
+                raise
+            log.info("Файл так и не обработался, отправляю текст без вложения")
+        await self._render(
+            target, message_id,
+            build_caption(session)
+            + "\n\n⚠️ Файл не успел обработаться в MAX. Попробуйте качество ниже.",
+            keyboard=keyboard,
+        )
+
+    async def _fetch(
+        self,
+        session: Session,
+        work: Path,
+        target: dict[str, int],
+        message_id: str | None,
+        label: str,
+        *,
+        height: int | None,
+        audio: bool,
+    ) -> Path:
+        max_bytes = (self._settings.max_audio_mb if audio else self._settings.max_video_mb) * 1024 * 1024
+        if audio and session.info.duration and session.info.duration > 3600:
+            raise DownloadError("Видео длиннее 60 минут — MAX не примет такой аудиофайл.")
+
+        # Видео сверх лимита больше не ошибка — оно уйдёт файлом. Поэтому
+        # намеренно не пересобираем в меньшем качестве: качаем то, что просили.
+        attempts: list[int | None] = [height]
+        if audio:
+            # Аудио уходит только аудио-вложением, лимит жёсткий.
+            attempts = [attempt for attempt in attempts if True]
+        progress = self._progress_reporter(target, message_id, label)
+        for attempt in attempts:
+            self._clear(work)
+            try:
+                return await self._ytdlp.download(
+                    session.url, work, height=attempt, max_bytes=max_bytes,
+                    audio_only=audio, progress=progress,
+                )
+            except TooLarge as exc:
+                log.info("Аудио не влезло при %sp: %s — пробую ниже", attempt, exc)
+                if attempt is None:
+                    raise
+        raise DownloadError("Не удалось скачать видео.")
+
+    # --- служебное ---------------------------------------------------------
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    @staticmethod
+    def _clear(directory: Path) -> None:
+        for item in directory.iterdir():
+            with contextlib.suppress(OSError):
+                item.unlink()
+
+    def _progress_reporter(self, target: dict[str, int], message_id: str | None, label: str) -> Any:
+        """Обновляет одно и то же сообщение, не чаще раза в PROGRESS_INTERVAL.
+
+        Раньше каждые 7% уходило новое сообщение — чат забивался десятком
+        строк. Теперь это одна плашка, которая просто меняет текст.
+        """
+        state: dict[str, Any] = {"percent": -1.0, "at": 0.0, "message_id": message_id}
+
+        def report(percent: float) -> None:
+            now = time.monotonic()
+            if now - state["at"] < PROGRESS_INTERVAL:
+                return
+            if percent < 99.5 and percent - state["percent"] < PROGRESS_STEP:
+                return
+            state["percent"] = percent
+            state["at"] = now
+            self._spawn(self._render_progress(target, state, f"⬇️ Скачиваю {label}: {percent:.0f}%"))
+
+        return report
+
+    async def _render_progress(
+        self, target: dict[str, int], state: dict[str, Any], text: str,
+    ) -> None:
+        """Правит плашку прогресса на месте, а не плодит сообщения."""
+        if state["message_id"]:
+            try:
+                await self._api.edit_message(state["message_id"], text=text)
+                return
+            except MaxApiError as exc:
+                log.debug("Прогресс не обновился: %s", exc)
+                return
+        message = await self._api.send_message(**target, text=text)
+        state["message_id"] = message.get("body", {}).get("mid") if isinstance(message, dict) else None
+
+    async def _render(
+        self,
+        target: dict[str, int],
+        message_id: str | None,
+        text: str,
+        *,
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        keyboard: Sequence[Sequence[Mapping[str, Any]]] | None = None,
+    ) -> None:
+        if message_id:
+            try:
+                await self._api.edit_message(message_id, text=text, attachments=attachments, keyboard=keyboard)
+                return
+            except MaxApiError as exc:
+                log.info("edit_message не удался (%s), отправляю новое сообщение", exc)
+        await self._api.send_message(**target, text=text, attachments=attachments, keyboard=keyboard)
+
+    async def _safe_render(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            await self._render(*args, **kwargs)
+        except MaxApiError as exc:
+            log.info("Не удалось обновить сообщение: %s", exc)
+
+    async def _send_start(self, target: dict[str, int]) -> None:
+        await self._api.send_message(
+            **target,
+            text=start_text(self._settings.max_video_mb),
+            keyboard=hint_keyboard(),
+        )
+
+    # --- лента рекомендаций и поиск ----------------------------------------
+
+    async def _send_feed(
+        self,
+        target: dict[str, int],
+        items: Sequence[MediaInfo],
+        *,
+        title: str,
+        sid: str = "",
+        query: str = "",
+    ) -> None:
+        """Лента рекомендаций: обложка первого ролика + список в тексте.
+
+        YouTube нельзя встроить в сообщение MAX, поэтому лента — это нумерованный
+        список (позиция, название, канал, длительность, просмотры) на обложке
+        самого ролика и кнопки «1», «2», … для скачивания любого из них.
+        """
+        if not items:
+            await self._api.send_message(**target, text=title, keyboard=[[
+                {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
+                {"type": "callback", "text": "⬅️ Назад", "payload": "home"},
+            ]])
+            return
+
+        first = items[0]
+        feed_sid = uuid.uuid4().hex[:10]
+        now = time.time()
+        self._gc(now)
+        for index, item in enumerate(items, start=1):
+            key = f"{feed_sid}{index:02d}"
+            self._sessions[key] = Session(sid=key, url=item.url, info=item, created=now)
+            if item.video_id and item.title:
+                self._titles[item.video_id] = item.title
+
+        lines = [title, ""]
+        for index, item in enumerate(items, start=1):
+            meta = " · ".join(
+                value
+                for value in (human_duration(item.duration), human_views(item.view_count))
+                if value
+            )
+            channel = f" — {html.escape(item.uploader)}" if item.uploader else ""
+            suffix = f"  <i>{meta}</i>" if meta else ""
+            lines.append(f"<b>{index}.</b> {html.escape(item.title)}{channel}{suffix}")
+            # Ссылка: в href нельзя ставить html.escape (он делает &#x27; и ломает адрес),
+            # поэтому небезопасные символы кодируются в процентах, а подпись экранируется.
+            link = safe_url(item.url)
+            label = html.escape(f"youtube.com/watch?v={item.video_id}" if item.video_id else item.url)
+            if link:
+                lines.append(f'<a href="{link}">{label}</a>')
+            lines.append("")
+
+        # Кнопки-цифры: payload вида dl|<feed_sid><NN>, где sid — ключ сессии.
+        numbered = [
+            {"type": "callback", "text": str(index), "payload": f"dl|{feed_sid}{index:02d}"}
+            for index in range(1, len(items) + 1)
+        ]
+        rows = [numbered[index:index + 5] for index in range(0, len(numbered), 5)]
+        rows.append([
+            {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
+        ])
+        if first.thumbnail:
+            with contextlib.suppress(MaxApiError):
+                # title — это уже готовая разметка (с <b> и т. п.), её не экранируем.
+                await self._api.send_message(
+                    **target,
+                    text=fit_lines([title], COVER_CAPTION_LIMIT),
+                    attachments=[{"type": "image", "payload": {"url": first.thumbnail}}],
+                )
+        await self._api.send_message(
+            **target,
+            text=fit_lines(lines),
+            keyboard=rows,
+        )
+
+    async def _send_recommendations(self, target: dict[str, int], session: Session) -> None:
+        """«Похожие»: лента рекомендаций YouTube для текущего ролика."""
+        video_id = session.info.video_id or youtube_video_id(session.info.webpage_url or session.url)
+        if not video_id:
+            await self._api.send_message(**target, text="Для этого источника рекомендаций нет.")
+            return
+        try:
+            items = await self._ytdlp.recommendations(video_id, limit=RECOMMENDATIONS)
+        except DownloadError as exc:
+            items = []
+            log.info("Рекомендации не получены: %s", exc.details or exc)
+        title = f"🎬 Похожее на «{html.escape(session.info.title)}»" if items else (
+            "😔 Похожие видео не нашлись. Попробуйте поиск по названию:"
+        )
+        await self._send_feed(target, items, title=title)
+
+    async def _search(self, target: dict[str, int], query: str) -> None:
+        """Поиск по названию: yt-dlp ytsearch, в ответ — та же лента."""
+        query = " ".join(query.split())[:120]
+        if not query:
+            await self._api.send_message(
+                **target,
+                text="🔍 <b>Поиск</b>\n\nПришлите название: просто напишите его в чат.",
+                keyboard=[[{"type": "callback", "text": "⬅️ Назад", "payload": "home"}]],
+            )
+            return
+        try:
+            items = await self._ytdlp.search(query, limit=SEARCH_RESULTS)
+        except DownloadError as exc:
+            log.info("Поиск не удался: %s", exc.details or exc)
+            await self._api.send_message(**target, text=f"😔 Поиск не удался: {html.escape(exc.user_message)}")
+            return
+        title = (
+            f"🔍 Результаты: <b>{html.escape(query)}</b>"
+            if items
+            else f"😔 По запросу «{html.escape(query)}» ничего не нашлось."
+        )
+        await self._send_feed(target, items, title=title, query=query)
+
+    def _new_session(self, link: str, info: MediaInfo) -> Session:
+        now = time.time()
+        self._gc(now)
+        session = Session(sid=uuid.uuid4().hex[:10], url=link, info=info, created=now)
+        self._sessions[session.sid] = session
+        return session
+
+    def _gc(self, now: float) -> None:
+        expired = [sid for sid, item in self._sessions.items() if now - item.created > SESSION_TTL]
+        for sid in expired:
+            self._sessions.pop(sid, None)
+        while len(self._sessions) > SESSION_LIMIT:
+            oldest = min(self._sessions.values(), key=lambda item: item.created)
+            self._sessions.pop(oldest.sid, None)
+
+    # --- цикл Long Polling -------------------------------------------------
+
+    async def run_forever(self) -> None:
+        marker: int | None = None
+        backoff = 1.0
+        log.info("Слушаю обновления через Long Polling")
+        while True:
+            try:
+                data = await self._api.get_updates(
+                    marker=marker,
+                    timeout=30,
+                    limit=100,
+                    types=["message_created", "message_callback", "bot_started"],
+                )
+            except (MaxApiError, httpx.HTTPError) as exc:
+                log.warning("Long polling: %s — переподключаюсь через %.0f c", exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+                continue
+            backoff = 1.0
+            if data.get("marker") is not None:
+                marker = data["marker"]
+            for update in data.get("updates") or []:
+                self._spawn(self.handle_update(update))
+
+
+# --- запуск ---------------------------------------------------------------
+
+
+def build_api(settings: Settings) -> MaxClient:
+    if settings.api_ca_bundle and not Path(settings.api_ca_bundle).is_file():
+        raise SystemExit(f"MAX_API_CA_BUNDLE: файл {settings.api_ca_bundle} не найден")
+    return MaxClient(
+        settings.token,
+        proxy=settings.api_proxy,
+        verify=settings.api_ca_bundle or True,
+    )
+
+
+def build_ytdlp(settings: Settings) -> YtDlp:
+    return YtDlp(
+        settings.ytdlp,
+        proxy=settings.proxy,
+        proxy_pool=settings.proxy_pool,
+        cookies=settings.cookies,
+        cookies_from_browser=settings.cookies_from_browser,
+    )
+
+
+async def check(settings: Settings) -> None:
+    async with build_api(settings) as api:
+        me = await api.get_me()
+    print(f"Токен рабочий: {me.get('name')} (@{me.get('username')}, id={me.get('user_id')})")
+
+
+async def subscribe(settings: Settings, url: str) -> None:
+    """Подписывает бота на вебхук по адресу url (для размещения на хостинге)."""
+    async with build_api(settings) as api:
+        me = await api.get_me()
+        await api.subscribe(url)
+        current = await api.subscriptions()
+    print(f"Бот {me.get('name')} (@{me.get('username')}) слушает {url}")
+    for item in current:
+        print(f"  подписка: {item.get('url')}")
+
+
+async def run_polling(settings: Settings) -> None:
+    settings.work_dir.mkdir(parents=True, exist_ok=True)
+    async with build_api(settings) as api:
+        me = await api.get_me()
+        log.info("Бот %s (@%s) на связи", me.get("name"), me.get("username"))
+        bot = VideoBot(api, build_ytdlp(settings), settings)
+        await bot.run_forever()
+
+
+async def run_webhook(settings: Settings) -> None:
+    from aiohttp import web
+
+    settings.work_dir.mkdir(parents=True, exist_ok=True)
+    api = build_api(settings)
+    bot = VideoBot(api, build_ytdlp(settings), settings)
+
+    async def handle(request: web.Request) -> web.Response:
+        try:
+            update = await request.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        bot._spawn(bot.handle_update(update))
+        return web.json_response({"ok": True})
+
+    async def health(_: web.Request) -> web.Response:
+        return web.json_response({"ok": True})
+
+    async def on_startup(_: web.Application) -> None:
+        me = await api.get_me()
+        log.info("Webhook-бот %s (@%s) на связи", me.get("name"), me.get("username"))
+
+    async def on_cleanup(_: web.Application) -> None:
+        await api.aclose()
+
+    app = web.Application()
+    app.router.add_post(settings.webhook_path, handle)
+    app.router.add_get("/healthz", health)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    # Тот же процесс отдаёт мини-приложение: один адрес для Render и для
+    # белых списков — страница и вебхуки на одном домене.
+    from miniapp.server import add_routes
+
+    add_routes(app, bot._ytdlp)
+    # run_app создаёт свой цикл событий, а main() уже запустил asyncio.run —
+    # поэтому поднимаем сервер прямо в текущем цикле.
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, settings.webhook_host, settings.webhook_port)
+    await site.start()
+    log.info("Webhook слушает %s:%s%s", settings.webhook_host, settings.webhook_port, settings.webhook_path)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
+def main() -> None:
+    load_dotenv(Path(__file__).with_name(".env"))
+    parser = argparse.ArgumentParser(description="Бот MAX: видео из YouTube и VK")
+    parser.add_argument("--webhook", action="store_true", help="работать через webhook вместо Long Polling")
+    parser.add_argument("--check", action="store_true", help="проверить токен и выйти")
+    parser.add_argument("--subscribe", metavar="URL", help="подписать бота на вебхук по адресу URL")
+    args = parser.parse_args()
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    # Дублируем в файл: бот работает в фоне, и без лога не видно, что он делает.
+    try:
+        handlers.append(logging.FileHandler(Path(__file__).with_name("bot.log"), encoding="utf-8"))
+    except OSError:
+        pass
+    logging.basicConfig(
+        level=(_env("LOG_LEVEL", "INFO") or "INFO").upper(),
+        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        handlers=handlers,
+    )
+    settings = Settings.from_env()
+    try:
+        if args.check:
+            asyncio.run(check(settings))
+        elif args.subscribe:
+            asyncio.run(subscribe(settings, args.subscribe))
+        elif args.webhook:
+            asyncio.run(run_webhook(settings))
+        else:
+            asyncio.run(run_polling(settings))
+    except KeyboardInterrupt:
+        log.info("Остановлен")
+
+
+if __name__ == "__main__":
+    main()

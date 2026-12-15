@@ -1,0 +1,579 @@
+"""Юнит-тесты ядра бота (без сети и без реального yt-dlp)."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import httpx
+
+from bot import (
+    Session,
+    Settings,
+    VideoBot,
+    build_card,
+    cover_urls,
+    human_duration,
+    human_views,
+    hint_keyboard,
+    pick_heights,
+    resolve_target,
+    watch_url,
+    youtube_video_id,
+)
+from downloader import (
+    DownloadError,
+    MediaInfo,
+    SourceUnavailable,
+    TooLarge,
+    YtDlp,
+    _flat_entries,
+    detect_source,
+    extract_link,
+    format_selector,
+    pick_thumbnail,
+)
+from maxapi import MaxApiError, MaxClient, _default_no_proxy, _valid_proxy
+
+
+class LinkTests(unittest.TestCase):
+    def test_extract_link(self) -> None:
+        self.assertEqual(extract_link("смотри https://youtu.be/abc?t=1, круто"), "https://youtu.be/abc?t=1")
+        self.assertIsNone(extract_link("просто текст без ссылки"))
+
+    def test_detect_source(self) -> None:
+        self.assertEqual(detect_source("https://www.youtube.com/watch?v=1"), "youtube")
+        self.assertEqual(detect_source("https://youtu.be/1"), "youtube")
+        self.assertEqual(detect_source("https://vk.com/video-1_2"), "vk")
+        self.assertEqual(detect_source("https://vkvideo.ru/video-1_2"), "vk")
+        self.assertEqual(detect_source("https://example.com/v/1"), "other")
+
+    def test_duration(self) -> None:
+        self.assertEqual(human_duration(90), "1:30")
+        self.assertEqual(human_duration(3661), "1:01:01")
+        self.assertEqual(human_duration(0), "")
+
+    def test_human_views(self) -> None:
+        self.assertEqual(human_views(950), "950 просмотров")
+        self.assertEqual(human_views(12_400), "12 тыс. просмотров")
+        self.assertEqual(human_views(1_500_000), "1.5 млн просмотров")
+        self.assertEqual(human_views(1_600_000_000), "1.6 млрд просмотров")
+        self.assertEqual(human_views(None), "")
+
+
+class FeedTests(unittest.TestCase):
+    def test_flat_entries_parses_metadata_and_skips_invalid_entries(self) -> None:
+        stdout = json.dumps({
+            "entries": [
+                None,
+                {"title": "Без ID"},
+                {
+                    "id": "video-1",
+                    "title": "  Название  ",
+                    "duration": 95,
+                    "channel": "Канал",
+                },
+            ]
+        }, ensure_ascii=False).encode("utf-8")
+
+        entries = _flat_entries(stdout)
+
+        self.assertEqual(len(entries), 1)
+        info = entries[0]
+        self.assertEqual(info.title, "Название")
+        self.assertEqual(info.video_id, "video-1")
+        self.assertEqual(info.url, "https://www.youtube.com/watch?v=video-1")
+        self.assertEqual(info.duration, 95)
+        self.assertEqual(info.uploader, "Канал")
+
+    def test_hint_keyboard_has_search_callback(self) -> None:
+        buttons = [button for row in hint_keyboard() for button in row]
+        self.assertIn(
+            {"type": "callback", "text": "🔍 Поиск по названию", "payload": "search"},
+            buttons,
+        )
+
+    def test_search_and_recommendations_are_coroutines(self) -> None:
+        self.assertTrue(inspect.iscoroutinefunction(YtDlp.search))
+        self.assertTrue(inspect.iscoroutinefunction(YtDlp.recommendations))
+
+
+class SearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_search_returns_no_results_without_starting_process(self) -> None:
+        ytdlp = YtDlp("yt-dlp")
+        with patch("downloader.asyncio.create_subprocess_exec") as create_process:
+            self.assertEqual(await ytdlp.search("   \n "), [])
+        create_process.assert_not_called()
+
+
+class FormatTests(unittest.TestCase):
+    def test_selector_prefers_h264(self) -> None:
+        selector = format_selector(720)
+        self.assertIn("vcodec^=avc1", selector)
+        self.assertIn("height<=720", selector)
+        self.assertEqual(format_selector(None, audio_only=True), "bestaudio/best")
+
+    def test_pick_heights(self) -> None:
+        self.assertEqual(pick_heights([1080, 720, 360, 144]), [1080, 720, 360])
+        self.assertEqual(pick_heights([]), [])
+
+    def test_pick_thumbnail_takes_biggest(self) -> None:
+        data = {
+            "thumbnail": "https://i.ytimg.com/vi/x/hqdefault.jpg",
+            "thumbnails": [
+                {"url": "https://i.ytimg.com/vi/x/hqdefault.jpg", "width": 480, "height": 360},
+                {"url": "https://i.ytimg.com/vi/x/maxresdefault.jpg", "width": 1280, "height": 720},
+                {"url": "https://i.ytimg.com/vi/x/sddefault.jpg", "width": 640, "height": 480},
+            ],
+        }
+        self.assertEqual(
+            pick_thumbnail(data),
+            ("https://i.ytimg.com/vi/x/maxresdefault.jpg", 1280 * 720),
+        )
+        # Без списка thumbnails берём единственную обложку.
+        self.assertEqual(pick_thumbnail({"thumbnail": "https://a/b.jpg"}), ("https://a/b.jpg", 0))
+        self.assertEqual(pick_thumbnail({}), (None, 0))
+
+
+class ErrorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ytdlp = YtDlp("yt-dlp")
+
+    def test_private_video(self) -> None:
+        error = self.ytdlp._error("ERROR: [youtube] x: Private video. Sign in if you've been granted access")
+        self.assertIsInstance(error, SourceUnavailable)
+        self.assertIn("приватное", error.user_message)
+
+    def test_geo_blocked_video(self) -> None:
+        error = self.ytdlp._error("ERROR: [youtube] x: The uploader has not made this video available in your country")
+        self.assertIn("гео-ограничение", error.user_message)
+
+    def test_unavailable_video(self) -> None:
+        error = self.ytdlp._error("ERROR: [youtube] x: Video unavailable")
+        self.assertIn("недоступно", error.user_message)
+
+    def test_bot_check_keeps_hint_about_cookies(self) -> None:
+        error = self.ytdlp._error("ERROR: Sign in to confirm you're not a bot")
+        self.assertIn("COOKIES_FILE", error.user_message)
+
+
+class CardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        info = MediaInfo(
+            url="https://youtu.be/x",
+            title="Тестовое <видео>",
+            uploader="Автор",
+            duration=90,
+            heights=[1080, 720, 360],
+        )
+        self.session = Session(sid="abc", url="https://youtu.be/x", info=info, created=0)
+
+    def test_card_buttons(self) -> None:
+        text, rows = build_card(self.session)
+        payloads = [button["payload"] for row in rows for button in row if button["type"] == "callback"]
+        self.assertIn("dl|abc|720", payloads)
+        self.assertIn("au|abc", payloads)
+        self.assertIn("Тестовое &lt;видео&gt;", text)
+
+    def test_generic_source_gets_extra_buttons(self) -> None:
+        info = MediaInfo(url="https://example.com/v", title="X", duration=30)
+        session = Session(sid="g", url="https://example.com/v", info=info, created=0)
+        _, rows = build_card(session)
+        payloads = [button.get("payload") for row in rows for button in row]
+        self.assertIn("home", payloads)
+        self.assertNotIn("home", [b.get("payload") for row in build_card(self.session)[1] for b in row])
+
+    def test_long_video_warning(self) -> None:
+        info = MediaInfo(url="u", title="X", duration=3 * 3600, heights=[1080])
+        self.assertTrue(info.will_be_too_large(240))
+        short = MediaInfo(url="u", title="X", duration=30, heights=[720])
+        self.assertFalse(short.will_be_too_large(240))
+
+    def test_card_has_no_watch_button_and_has_recommendations(self) -> None:
+        _, rows = build_card(self.session)
+        buttons = [button for row in rows for button in row]
+        payloads = [button.get("payload", "") for button in buttons]
+        self.assertNotIn("▶️ Смотреть", [button["text"] for button in buttons])
+        self.assertIn("rel|abc", payloads)
+
+    def test_card_shows_channel_duration_views(self) -> None:
+        info = MediaInfo(
+            url="https://youtu.be/x", title="Заголовок", uploader="Канал",
+            duration=125, view_count=1_500_000, heights=[720],
+        )
+        text, _ = build_card(Session(sid="v", url=info.url, info=info, created=0))
+        self.assertIn("Канал", text)
+        self.assertIn("2:05", text)
+        self.assertIn("1.5 млн просмотров", text)
+
+    def test_card_quality_buttons_are_callbacks(self) -> None:
+        _, rows = build_card(self.session)
+        quality = [b for row in rows for b in row if b["type"] == "callback" and b["payload"].startswith("dl|")]
+        self.assertEqual([b["text"] for b in quality], ["📥 1080p", "📥 720p", "📥 360p"])
+        self.assertTrue(all(b["payload"].startswith("dl|abc|") for b in quality))
+
+    def test_watch_url_normalises_youtube_forms(self) -> None:
+        cases = {
+            "https://youtu.be/x?t=30": "x",
+            "https://www.youtube.com/watch?v=x&list=1": "x",
+            "https://www.youtube.com/shorts/x": "x",
+            "https://m.youtube.com/embed/x": "x",
+            "https://www.youtube.com/live/x": "x",
+        }
+        for url, expected in cases.items():
+            self.assertEqual(youtube_video_id(url), expected, url)
+        self.assertIsNone(youtube_video_id("https://vk.com/video-1_2"))
+        info = MediaInfo(url="https://youtu.be/x?t=30", title="X")
+        session = Session(sid="s", url=info.url, info=info, created=0)
+        self.assertEqual(watch_url(session), "https://www.youtube.com/watch?v=x")
+
+    def test_cover_urls_prefer_maxres(self) -> None:
+        info = MediaInfo(
+            url="https://youtu.be/x", title="X",
+            thumbnail="https://i.ytimg.com/vi/x/hqdefault.jpg", thumbnail_area=480 * 360,
+        )
+        urls = cover_urls(info)
+        self.assertEqual(urls[0], "https://i.ytimg.com/vi/x/maxresdefault.jpg")
+        self.assertIn("https://i.ytimg.com/vi/x/hqdefault.jpg", urls)
+        self.assertEqual(len(urls), len(set(urls)))
+        # Не-YouTube: только то, что нашёл yt-dlp.
+        other = MediaInfo(url="https://example.com/v", title="X", thumbnail="https://example.com/a.jpg")
+        self.assertEqual(cover_urls(other), ["https://example.com/a.jpg"])
+
+    def test_resolve_target(self) -> None:
+        message = {"recipient": {"chat_id": 7, "user_id": 3}, "sender": {"user_id": 3}}
+        self.assertEqual(resolve_target(message), {"chat_id": 7})
+        self.assertEqual(resolve_target({"sender": {"user_id": 3}}), {"user_id": 3})
+
+
+class EnvTests(unittest.TestCase):
+    def test_broken_no_proxy_is_cleaned(self) -> None:
+        import os
+
+        previous = os.environ.get("NO_PROXY")
+        os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1,[::1],,bad["
+        try:
+            # httpx разбирает и "::1", и "[::1]" как host="[" port=":1]" —
+            # IPv6-записи отбрасываем целиком, мусор bad[ тоже
+            self.assertEqual(_default_no_proxy(), "localhost,127.0.0.1")
+        finally:
+            if previous is None:
+                os.environ.pop("NO_PROXY", None)
+            else:
+                os.environ["NO_PROXY"] = previous
+
+    def test_bad_proxy_is_ignored(self) -> None:
+        self.assertIsNone(_valid_proxy("[::1]"))
+        self.assertEqual(_valid_proxy("http://127.0.0.1:1080"), "http://127.0.0.1:1080")
+
+
+def _client(handler, **kwargs) -> MaxClient:
+    return MaxClient(
+        "token", transport=httpx.MockTransport(handler), ready_delays=(0, 0), **kwargs
+    )
+
+
+class ApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_send_message_payload(self) -> None:
+        captured: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["url"] = str(request.url)
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"message": {"body": {"mid": "m1"}}})
+
+        client = _client(handler)
+        try:
+            message = await client.send_message(
+                chat_id=42,
+                text="привет",
+                keyboard=[[{"type": "link", "text": "x", "url": "https://example.com"}]],
+            )
+        finally:
+            await client.aclose()
+
+        self.assertIn("chat_id=42", captured["url"])
+        self.assertEqual(captured["body"]["format"], "html")
+        self.assertEqual(captured["body"]["attachments"][0]["type"], "inline_keyboard")
+        self.assertEqual(message["body"]["mid"], "m1")
+
+    async def test_upload_takes_token_from_first_step(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.path == "/uploads":
+                return httpx.Response(200, json={"url": "https://up.example/file", "token": "tok-1"})
+            return httpx.Response(200, text="<retval>1</retval>")
+
+        client = _client(handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "v.mp4"
+            path.write_bytes(b"0" * 32)
+            try:
+                token = await client.upload("video", path, "video/mp4")
+            finally:
+                await client.aclose()
+
+        self.assertEqual(token, "tok-1")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1].url.host, "up.example")
+
+    async def test_upload_parses_xml_token(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/uploads":
+                return httpx.Response(200, json={"url": "https://up.example/file"})
+            return httpx.Response(200, text="<response><token>xml-token</token></response>")
+
+        client = _client(handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "v.mp4"
+            path.write_bytes(b"0" * 8)
+            try:
+                token = await client.upload("video", path, "video/mp4")
+            finally:
+                await client.aclose()
+        self.assertEqual(token, "xml-token")
+
+    async def test_attachment_not_ready_retry(self) -> None:
+        attempts: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            attempts.append(request)
+            if len(attempts) == 1:
+                return httpx.Response(400, json={"code": "attachment.not.ready", "message": "wait"})
+            return httpx.Response(200, json={"message": {"body": {"mid": "m2"}}})
+
+        client = _client(handler)
+        try:
+            message = await client.send_attachment("video", "tok", chat_id=1)
+        finally:
+            await client.aclose()
+        self.assertEqual(message["body"]["mid"], "m2")
+        self.assertEqual(len(attempts), 2)
+
+
+class FakeApi:
+    def __init__(self, reject_images: bool = False) -> None:
+        self.sent: list[dict] = []
+        self.edited: list[tuple[str, dict]] = []
+        self.uploads: list[tuple[str, str]] = []
+        self.reject_images = reject_images
+
+    async def send_message(self, **kwargs):
+        if self.reject_images and any(item["type"] == "image" for item in kwargs.get("attachments") or ()):
+            raise MaxApiError(400, {"code": "attachment.not.ready"})
+        self.sent.append(kwargs)
+        return {"body": {"mid": "new"}}
+
+    async def edit_message(self, message_id, **kwargs):
+        self.edited.append((message_id, kwargs))
+        return {"body": {"mid": message_id}}
+
+    async def upload(self, kind, path, mime):
+        self.uploads.append((kind, "tok"))
+        return "tok"
+
+    async def send_attachment(self, kind, token, *, text="", keyboard=None, **target):
+        self.sent.append({
+            "text": text,
+            "attachments": [{"type": kind, "payload": {"token": token}}],
+            "keyboard": keyboard,
+            **target,
+        })
+        return {"body": {"mid": "att"}}
+
+
+class FakeYtDlp:
+    async def download(self, url, dest, *, height, max_bytes, audio_only, progress):
+        if progress:
+            progress(50.0)
+        path = Path(dest) / "video.mp4"
+        path.write_bytes(b"x" * 1024)
+        return path
+
+
+class JobTests(unittest.IsolatedAsyncioTestCase):
+    async def test_job_uploads_and_edits_message(self) -> None:
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeYtDlp(), Settings(token="t", work_dir=Path(tmp)))
+            session = Session(
+                sid="s1",
+                url="https://youtu.be/x",
+                info=MediaInfo(url="https://youtu.be/x", title="Заголовок"),
+                created=0.0,
+            )
+            await bot._run_job({"chat_id": 1}, "mid-1", session, height=720, audio=False)
+
+        self.assertEqual(api.uploads, [("video", "tok")])
+        # Вложение уходит через send_attachment (с ожиданием обработки в MAX).
+        final = next(msg for msg in api.sent if msg.get("attachments"))
+        self.assertEqual(final["attachments"][0]["payload"]["token"], "tok")
+        self.assertEqual(final["attachments"][0]["type"], "video")
+        self.assertIn("Заголовок", final["text"])
+        # В готовом файле остаются кнопки другого качества и похожих роликов.
+        payloads = [b.get("payload", "") for row in final["keyboard"] for b in row]
+        self.assertIn("menu|s1", payloads)
+        self.assertIn("rel|s1", payloads)
+        self.assertNotIn("▶️ Смотреть", [b["text"] for row in final["keyboard"] for b in row])
+
+    async def test_job_keeps_progress(self) -> None:
+        class ProgressYtDlp(FakeYtDlp):
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress):
+                if progress:
+                    progress(10.0)
+                return await super().download(
+                    url, dest, height=height, max_bytes=max_bytes,
+                    audio_only=audio_only, progress=progress,
+                )
+
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, ProgressYtDlp(), Settings(token="t", work_dir=Path(tmp)))
+            session = Session(sid="s2", url="https://youtu.be/x", info=MediaInfo(url="https://youtu.be/x", title="T"), created=0.0)
+            await bot._run_job({"chat_id": 1}, "mid-2", session, height=1080, audio=False)
+
+        texts = [kwargs["text"] for _, kwargs in api.edited]
+        self.assertTrue(any("Скачиваю 1080p" in text for text in texts))
+
+    async def test_oversized_video_goes_as_file(self) -> None:
+        """Видео больше лимита не роняет скачивание — уходит обычным файлом."""
+
+        class BigYtDlp(FakeYtDlp):
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress):
+                path = await super().download(
+                    url, dest, height=height, max_bytes=max_bytes,
+                    audio_only=audio_only, progress=progress,
+                )
+                # Раздуваем файл выше лимита, как будто пришёл большой ролик.
+                with path.open("ab") as fh:
+                    fh.write(b"\0" * (max_bytes + 1))
+                return path
+
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, BigYtDlp(), Settings(token="t", work_dir=Path(tmp), max_video_mb=1))
+            session = Session(sid="s3", url="https://youtu.be/x", info=MediaInfo(url="https://youtu.be/x", title="T"), created=0.0)
+            await bot._run_job({"chat_id": 1}, "mid-3", session, height=720, audio=False)
+
+        self.assertEqual([kind for kind, _ in api.uploads], ["file"])
+        # Вложение уходит отдельным сообщением, поэтому ищем его в sent.
+        final = next(msg for msg in api.sent if msg.get("attachments"))
+        self.assertEqual(final["attachments"][0]["type"], "file")
+
+
+class FakeProbe:
+    def __init__(self, result) -> None:
+        self.result = result
+
+    async def probe(self, url):
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+class CardFlowTests(unittest.IsolatedAsyncioTestCase):
+    def _session(self) -> Session:
+        info = MediaInfo(
+            url="https://youtu.be/x?t=5",
+            title="Ролик",
+            uploader="Канал",
+            duration=60,
+            heights=[720],
+            thumbnail="https://i.ytimg.com/vi/x/hqdefault.jpg",
+            thumbnail_area=480 * 360,
+        )
+        return Session(sid="c1", url=info.url, info=info, created=0.0)
+
+    async def test_cover_is_sent_before_card(self) -> None:
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeProbe(None), Settings(token="t", work_dir=Path(tmp)))
+            await bot._send_card({"chat_id": 1}, self._session())
+
+        self.assertEqual(len(api.sent), 2)
+        cover, card = api.sent
+        # Обложка — отдельное image-вложение по url, самым крупным вариантом.
+        self.assertEqual(cover["attachments"], [
+            {"type": "image", "payload": {"url": "https://i.ytimg.com/vi/x/maxresdefault.jpg"}},
+        ])
+        self.assertIn("Ролик", cover["text"])
+        # Карточка — текст, без вложений, но с клавиатурой.
+        self.assertNotIn("attachments", card)
+        self.assertTrue(card["keyboard"])
+
+    async def test_cover_falls_back_to_next_url(self) -> None:
+        class PickyApi(FakeApi):
+            async def send_message(self, **kwargs):
+                for item in kwargs.get("attachments") or ():
+                    if item["payload"]["url"].endswith("maxresdefault.jpg"):
+                        raise MaxApiError(400, {"code": "attachment.not.ready"})
+                return await super().send_message(**kwargs)
+
+        api = PickyApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeProbe(None), Settings(token="t", work_dir=Path(tmp)))
+            await bot._send_card({"chat_id": 1}, self._session())
+
+        self.assertEqual(api.sent[0]["attachments"][0]["payload"]["url"], "https://i.ytimg.com/vi/x/hqdefault.jpg")
+        self.assertEqual(len(api.sent), 2)
+
+    async def test_card_sent_without_cover(self) -> None:
+        api = FakeApi(reject_images=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeProbe(None), Settings(token="t", work_dir=Path(tmp)))
+            await bot._send_card({"chat_id": 1}, self._session())
+
+        self.assertEqual(len(api.sent), 1)
+        self.assertTrue(api.sent[0]["keyboard"])
+
+    async def test_private_video_fallback(self) -> None:
+        api = FakeApi()
+        error = SourceUnavailable("Видео приватное: его видит только автор и приглашённые.")
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeProbe(error), Settings(token="t", work_dir=Path(tmp)))
+            await bot._show_card({"chat_id": 1}, "https://youtu.be/x")
+
+        self.assertEqual(len(api.sent), 1)
+        message = api.sent[0]
+        self.assertIn("приватное", message["text"])
+        # Если yt-dlp не видит видео, оставляем навигацию и поиск, но не кнопку просмотра.
+        buttons = [b for row in message["keyboard"] for b in row]
+        self.assertNotIn("▶️ Смотреть", [b["text"] for b in buttons])
+        self.assertIn("search", [b.get("payload") for b in buttons])
+        self.assertEqual(bot._sessions, {})
+
+    async def test_geo_blocked_fallback(self) -> None:
+        api = FakeApi()
+        error = SourceUnavailable("Видео заблокировано в регионе сервера бота (гео-ограничение).")
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeProbe(error), Settings(token="t", work_dir=Path(tmp)))
+            await bot._show_card({"user_id": 5}, "https://www.youtube.com/watch?v=x")
+
+        self.assertIn("гео-ограничение", api.sent[0]["text"])
+        buttons = [b for row in api.sent[0]["keyboard"] for b in row]
+        self.assertNotIn("▶️ Смотреть", [b["text"] for b in buttons])
+        self.assertIn("search", [b.get("payload") for b in buttons])
+
+    async def test_probe_success_sends_cover_and_card(self) -> None:
+        api = FakeApi()
+        info = MediaInfo(url="https://youtu.be/x", title="Ролик", heights=[720])
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeProbe(info), Settings(token="t", work_dir=Path(tmp)))
+            await bot._show_card({"chat_id": 1}, "https://youtu.be/x")
+
+        self.assertEqual(len(bot._sessions), 1)
+        self.assertEqual(len(api.sent), 2)
+        self.assertIn("Ролик", api.sent[1]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

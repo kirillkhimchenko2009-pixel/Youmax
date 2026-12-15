@@ -32,10 +32,10 @@ Render выполняет их из **корня репозитория**, по�
 
 | Настройка | Команда |
 | --- | --- |
-| Build Command | `pip install -r max-video-bot/requirements.txt` |
+| Build Command | `pip install -r requirements.txt` |
 | Start Command | `bash start.sh` |
 
-`start.sh` переходит в `max-video-bot/` и запускает
+`start.sh` запускается из корня репозитория и стартует
 `python -X utf8 bot.py --webhook` — тот же процесс отдаёт страницу,
 API мини-аппа и вебхуки MAX. Порт Render передаёт в `PORT`.
 
@@ -46,7 +46,6 @@ API мини-аппа и вебхуки MAX. Порт Render передаёт в
 автоподписку можно переменной `AUTO_SUBSCRIBE=0`; тогда подпишитесь вручную:
 
 ```bash
-cd max-video-bot
 python -X utf8 bot.py --subscribe https://max-video-bot.onrender.com/webhook
 ```
 
@@ -60,7 +59,6 @@ python -X utf8 bot.py --subscribe https://max-video-bot.onrender.com/webhook
 ## Запуск локально
 
 ```bash
-cd max-video-bot
 python -X utf8 bot.py --webhook      # страница и вебхуки, порт 8080
 python -X utf8 miniapp/run.py --port 8080   # только страница
 ```

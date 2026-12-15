@@ -1039,10 +1039,14 @@ async def run_webhook(settings: Settings) -> None:
     from aiohttp import web
 
     settings.work_dir.mkdir(parents=True, exist_ok=True)
-    api = build_api(settings)
-    bot = VideoBot(api, build_ytdlp(settings), settings)
+    # Без токена страница и API мини-аппа всё равно нужны — например, чтобы
+    # проверить, что сервис на хостинге поднялся. Бот в этом случае молчит.
+    api = build_api(settings) if settings.token else None
+    bot = VideoBot(api, build_ytdlp(settings), settings) if api else None
 
     async def handle(request: web.Request) -> web.Response:
+        if bot is None:
+            return web.json_response({"ok": False, "error": "MAX_BOT_TOKEN не задан"}, status=503)
         try:
             update = await request.json()
         except ValueError:
@@ -1054,18 +1058,28 @@ async def run_webhook(settings: Settings) -> None:
         return web.json_response({"ok": True})
 
     async def on_startup(_: web.Application) -> None:
-        me = await api.get_me()
-        log.info("Webhook-бот %s (@%s) на связи", me.get("name"), me.get("username"))
+        # Любая ошибка на старте (неверный токен, сеть, подписка) не должна
+        # останавливать сервер: Render убил бы сервис, и в логах был бы не
+        # диагноз, а «application failed to boot».
+        if api is None or bot is None:
+            log.error("MAX_BOT_TOKEN не задан — работает только мини-приложение")
+            return
+        try:
+            me = await api.get_me()
+            log.info("Webhook-бот %s (@%s) на связи", me.get("name"), me.get("username"))
+        except Exception as exc:  # noqa: BLE001
+            log.error("API MAX недоступен (проверьте MAX_BOT_TOKEN): %s", exc)
         try:
             url = await auto_subscribe(api, settings)
-        except Exception as exc:  # noqa: BLE001 — подписка не должна ронять старт
+        except Exception as exc:  # noqa: BLE001
             log.warning("Не удалось подписаться на вебхук: %s", exc)
         else:
             if url:
                 log.info("Подписка на вебхук обновлена: %s", url)
 
     async def on_cleanup(_: web.Application) -> None:
-        await api.aclose()
+        if api is not None:
+            await api.aclose()
 
     app = web.Application()
     app.router.add_post(settings.webhook_path, handle)
@@ -1076,7 +1090,9 @@ async def run_webhook(settings: Settings) -> None:
     # белых списков — страница и вебхуки на одном домене.
     from miniapp.server import add_routes
 
-    add_routes(app, bot._ytdlp)
+    # Мини-апп умеет отдавать ленту и превью без бота: yt-dlp нужен только
+    # для скачивания, а это делает сам бот.
+    add_routes(app, bot._ytdlp if bot is not None else build_ytdlp(settings))
     # run_app создаёт свой цикл событий, а main() уже запустил asyncio.run —
     # поэтому поднимаем сервер прямо в текущем цикле.
     runner = web.AppRunner(app)
@@ -1108,7 +1124,15 @@ def main() -> None:
         format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
         handlers=handlers,
     )
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except SystemExit as exc:
+        # В режиме вебхука страница и API мини-аппа работают и без токена —
+        # бот просто не принимает обновления. Так видно, что хостинг живой.
+        if not args.webhook:
+            raise
+        log.error("%s — запускаюсь без бота, работает только мини-приложение", exc)
+        settings = Settings(token="")
     try:
         if args.check:
             asyncio.run(check(settings))

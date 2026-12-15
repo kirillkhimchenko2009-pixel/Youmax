@@ -1,3 +1,3 @@
 @echo off
-cd /d "%~dp0max-video-bot"
+cd /d "%~dp0"
 python -X utf8 bot.py

@@ -3,9 +3,8 @@ services:
     name: max-video-bot
     runtime: python
     plan: free
-    # Сборка и запуск из корня репозитория — так Render не спрашивает
-    # Root Directory и сам находит requirements.txt и start.sh.
-    buildCommand: pip install -r max-video-bot/requirements.txt
+    # Код лежит в корне репозитория: Root Directory в Render оставить пустым.
+    buildCommand: pip install -r requirements.txt
     startCommand: bash start.sh
     healthCheckPath: /healthz
     autoDeploy: true

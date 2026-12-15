@@ -3,9 +3,12 @@ services:
     name: max-video-bot
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: python -X utf8 bot.py --webhook
+    # Сборка и запуск из корня репозитория — так Render не спрашивает
+    # Root Directory и сам находит requirements.txt и start.sh.
+    buildCommand: pip install -r max-video-bot/requirements.txt
+    startCommand: bash start.sh
     healthCheckPath: /healthz
+    autoDeploy: true
     envVars:
       - key: MAX_BOT_TOKEN
         sync: false          # вписать в панели Render, в git не попадает
@@ -13,6 +16,8 @@ services:
         value: "3.13.0"
       - key: WEBHOOK_PATH
         value: /webhook
+      - key: AUTO_SUBSCRIBE
+        value: "1"           # бот сам подпишется на <адрес>/webhook
       - key: MAX_VIDEO_MB
         value: "240"
       - key: WORK_DIR

@@ -18,6 +18,7 @@ from bot import (
     Session,
     Settings,
     VideoBot,
+    auto_subscribe,
     build_card,
     cover_urls,
     human_duration,
@@ -272,6 +273,39 @@ class EnvTests(unittest.TestCase):
     def test_bad_proxy_is_ignored(self) -> None:
         self.assertIsNone(_valid_proxy("[::1]"))
         self.assertEqual(_valid_proxy("http://127.0.0.1:1080"), "http://127.0.0.1:1080")
+
+
+class SubscribeTests(unittest.IsolatedAsyncioTestCase):
+    """Автоподписка на вебхук: адрес берётся из окружения хостинга."""
+
+    class Api:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        async def subscribe(self, url: str) -> None:
+            self.urls.append(url)
+
+    async def test_render_external_url_is_used(self) -> None:
+        api = self.Api()
+        env = {"RENDER_EXTERNAL_URL": "https://youmax.onrender.com/", "AUTO_SUBSCRIBE": "1"}
+        with patch.dict("os.environ", env, clear=False):
+            url = await auto_subscribe(api, Settings(token="t"))
+        self.assertEqual(url, "https://youmax.onrender.com/webhook")
+        self.assertEqual(api.urls, ["https://youmax.onrender.com/webhook"])
+
+    async def test_no_address_means_no_request(self) -> None:
+        api = self.Api()
+        with patch.dict("os.environ", {"AUTO_SUBSCRIBE": "1"}, clear=False):
+            with patch.dict("os.environ", {}, clear=True):
+                self.assertIsNone(await auto_subscribe(api, Settings(token="t")))
+        self.assertEqual(api.urls, [])
+
+    async def test_auto_subscribe_can_be_disabled(self) -> None:
+        api = self.Api()
+        env = {"RENDER_EXTERNAL_URL": "https://youmax.onrender.com", "AUTO_SUBSCRIBE": "0"}
+        with patch.dict("os.environ", env, clear=False):
+            self.assertIsNone(await auto_subscribe(api, Settings(token="t")))
+        self.assertEqual(api.urls, [])
 
 
 def _client(handler, **kwargs) -> MaxClient:

@@ -1012,6 +1012,20 @@ async def subscribe(settings: Settings, url: str) -> None:
         print(f"  подписка: {item.get('url')}")
 
 
+async def auto_subscribe(api: Any, settings: Settings) -> str | None:
+    """Подписывает бота на свой вебхук, если адрес сервиса известен из окружения.
+
+    На Render адрес выдаётся в RENDER_EXTERNAL_URL, поэтому после деплоя не нужно
+    вручную запускать --subscribe. AUTO_SUBSCRIBE=0 отключает автоподписку.
+    """
+    base = (_env("PUBLIC_BASE_URL") or _env("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not base or (_env("AUTO_SUBSCRIBE", "1") or "1") == "0":
+        return None
+    url = base + settings.webhook_path
+    await api.subscribe(url)
+    return url
+
+
 async def run_polling(settings: Settings) -> None:
     settings.work_dir.mkdir(parents=True, exist_ok=True)
     async with build_api(settings) as api:
@@ -1042,6 +1056,13 @@ async def run_webhook(settings: Settings) -> None:
     async def on_startup(_: web.Application) -> None:
         me = await api.get_me()
         log.info("Webhook-бот %s (@%s) на связи", me.get("name"), me.get("username"))
+        try:
+            url = await auto_subscribe(api, settings)
+        except Exception as exc:  # noqa: BLE001 — подписка не должна ронять старт
+            log.warning("Не удалось подписаться на вебхук: %s", exc)
+        else:
+            if url:
+                log.info("Подписка на вебхук обновлена: %s", url)
 
     async def on_cleanup(_: web.Application) -> None:
         await api.aclose()

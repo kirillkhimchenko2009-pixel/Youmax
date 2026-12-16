@@ -485,6 +485,18 @@ class VideoBot:
             return
         target = resolve_target(message)
         command = text.split(maxsplit=1)[0].lower().split("@")[0]
+        if command == "/id":
+            await self._api.send_message(
+                **target,
+                text=f"🪪 Ваш id: <code>{target.get('user_id') or target.get('chat_id')}</code>",
+            )
+            return
+        if command == "/broadcast":
+            self._spawn(self._broadcast(
+                int(sender.get("user_id") or 0),
+                text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else "",
+            ))
+            return
         # «1:30-2:00» — запрос фрагмента последнего открытого ролика.
         fragment = FRAGMENT_RE.match(text)
         if fragment:
@@ -887,6 +899,45 @@ class VideoBot:
         ))
 
     # --- служебное ---------------------------------------------------------
+
+    async def _broadcast(self, admin_id: int, message: str) -> None:
+        """Рассылка объявления всем пользователям бота.
+
+        Доступна только админам из ADMIN_IDS (env, через запятую). Пауза
+        между отправками — чтобы не упереться в лимиты MAX API.
+        """
+        admin_ids = {
+            int(raw) for raw in re.split(r"[\s,]+", _env("ADMIN_IDS") or "") if raw.isdigit()
+        }
+        if not admin_ids:
+            await self._api.send_message(
+                {"user_id": admin_id},
+                text="🔒 Рассылка выключена: добавьте ADMIN_IDS в переменные Render, "
+                     "узнать свой id — команда /id.",
+            )
+            return
+        if admin_id not in admin_ids:
+            await self._api.send_message({"user_id": admin_id}, text="🔒 Только для администратора.")
+            return
+        if not message:
+            await self._api.send_message(
+                {"user_id": admin_id},
+                text="📣 Использование: /broadcast Текст объявления",
+            )
+            return
+        users = self._store.all_users()
+        sent = failed = 0
+        for user_id in users:
+            try:
+                await self._api.send_message({"user_id": user_id}, text=f"📣 {message}")
+                sent += 1
+            except MaxApiError:
+                failed += 1
+            await asyncio.sleep(0.3)
+        await self._api.send_message(
+            {"user_id": admin_id},
+            text=f"✅ Рассылка завершена: {sent} доставлено, {failed} не прошло.",
+        )
 
     async def watch_subscriptions(self, interval: float = 1800.0) -> None:
         """Фоновый воркер подписок: раз в interval проверяет каналы и уведомляет.
@@ -1407,6 +1458,13 @@ async def run_webhook(settings: Settings) -> None:
     async def health(_: web.Request) -> web.Response:
         return web.json_response({"ok": True, "version": VERSION, "player": True})
 
+    async def index(_: web.Request) -> web.Response:
+        return web.Response(
+            text="Youmax MAX Bot · "+VERSION,
+            content_type="text/plain",
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def on_startup(_: web.Application) -> None:
         # Любая ошибка на старте (неверный токен, сеть, подписка) не должна
         # останавливать сервер: Render убил бы сервис, и в логах был бы не
@@ -1435,15 +1493,10 @@ async def run_webhook(settings: Settings) -> None:
     app = web.Application()
     app.router.add_post(settings.webhook_path, handle)
     app.router.add_get("/healthz", health)
+    # Диагностическая страница вместо удалённого мини-аппа.
+    app.router.add_get("/", index)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
-    # Тот же процесс отдаёт мини-приложение: один адрес для Render и для
-    # белых списков — страница и вебхуки на одном домене.
-    from miniapp.server import add_routes
-
-    # Мини-апп умеет отдавать ленту и превью без бота: yt-dlp нужен только
-    # для скачивания, а это делает сам бот.
-    add_routes(app, bot._ytdlp if bot is not None else build_ytdlp(settings))
     # run_app создаёт свой цикл событий, а main() уже запустил asyncio.run —
     # поэтому поднимаем сервер прямо в текущем цикле.
     runner = web.AppRunner(app)

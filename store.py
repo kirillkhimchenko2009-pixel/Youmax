@@ -229,6 +229,18 @@ class Store:
         ).fetchall()
         return [(int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in rows]
 
+    def all_users(self) -> list[int]:
+        """Все, кто хоть раз пользовался ботом — для рассылки обновлений."""
+        rows = self._db.execute(
+            "SELECT DISTINCT user_id FROM ("
+            "SELECT user_id FROM history UNION "
+            "SELECT user_id FROM saved UNION "
+            "SELECT user_id FROM liked UNION "
+            "SELECT user_id FROM subs UNION "
+            "SELECT user_id FROM settings)"
+        ).fetchall()
+        return [int(row[0]) for row in rows]
+
     def mark_last_video(self, user_id: int, channel_id: str, video_id: str) -> None:
         self._db.execute(
             "UPDATE subs SET last_video_id=?, ts=? WHERE user_id=? AND channel_id=?",

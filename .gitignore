@@ -7,3 +7,10 @@ tmp/
 cookies.txt
 tools/
 .venv/
+data/
+
+# временные проверочные файлы
+dump.txt
+probe.json
+media_server.log
+bot.log

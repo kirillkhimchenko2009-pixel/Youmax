@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Youmax Player</title>
+<style>
+  :root {
+    --bg: #0e0f13; --card: #171a21; --line: #262b36; --text: #eceef3;
+    --muted: #8f97a8; --accent: #4a7dff; --danger: #ff5d5d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 16px; }
+  header { display: flex; gap: 12px; align-items: center; padding: 4px 0 12px; }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
+  header .badge {
+    font-size: 12px; color: var(--muted); border: 1px solid var(--line);
+    border-radius: 999px; padding: 2px 10px;
+  }
+  form { display: flex; gap: 8px; margin-bottom: 14px; }
+  input {
+    flex: 1; background: var(--card); border: 1px solid var(--line); color: var(--text);
+    border-radius: 12px; padding: 11px 14px; font-size: 14px; outline: none;
+  }
+  input:focus { border-color: var(--accent); }
+  button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 12px;
+    padding: 11px 16px; font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--text); }
+  button:disabled { opacity: .5; cursor: default; }
+  .player { position: relative; border-radius: 16px; overflow: hidden; background: #000; aspect-ratio: 16/9; }
+  video { width: 100%; height: 100%; display: block; background: #000; }
+  .veil {
+    position: absolute; inset: 0; display: flex; flex-direction: column; gap: 10px;
+    align-items: center; justify-content: center; text-align: center; padding: 20px;
+    background: #000b; transition: opacity .2s ease;
+  }
+  .veil[hidden] { display: none; }
+  .veil p { margin: 0; color: var(--muted); font-size: 13px; }
+  .veil .error { color: var(--danger); }
+  .spinner {
+    width: 28px; height: 28px; border-radius: 50%; border: 3px solid #ffffff22;
+    border-top-color: var(--accent); animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .meta { margin: 14px 0 6px; }
+  .meta h2 { font-size: 17px; margin: 0 0 4px; }
+  .meta .sub { color: var(--muted); font-size: 13px; }
+  .qualities { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .qualities button { padding: 8px 14px; font-weight: 500; }
+  .qualities button.on { background: var(--accent); }
+  .hint { color: var(--muted); font-size: 12.5px; margin-top: 12px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Youmax · плеер</h1>
+    <span class="badge">высокое качество</span>
+    <span class="badge" id="proxyBadge">прокси: —</span>
+  </header>
+
+  <form id="openForm">
+    <input id="link" placeholder="Вставьте ссылку YouTube или ID видео" autocomplete="off" spellcheck="false">
+    <button type="submit">Смотреть</button>
+  </form>
+
+  <div class="player">
+    <video id="video" controls playsinline preload="metadata"></video>
+    <div class="veil" id="veil">
+      <div class="spinner" id="spin" hidden></div>
+      <p id="veilText">Вставьте ссылку — видео откроется без рекламы и качается потоком.</p>
+    </div>
+  </div>
+
+  <div class="meta">
+    <h2 id="title">Ничего не открыто</h2>
+    <div class="sub" id="sub"></div>
+  </div>
+
+  <div class="qualities" id="qualities"></div>
+  <p class="hint" id="hint">
+    Поток идёт через пул прокси, на диск ничего не сохраняется. Если качество «буферизуется»,
+    выберите ниже — чем мень��е номер, тем быстрее старт.
+  </p>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const veil = $("veil"), spin = $("spin"), veilText = $("veilText"), video = $("video");
+let current = null;
+
+function setVeil(text, { busy = false, error = false } = {}) {
+  veil.hidden = false;
+  spin.hidden = !busy;
+  veilText.textContent = text;
+  veilText.className = error ? "error" : "";
+}
+
+function videoId(raw) {
+  const value = (raw || "").trim();
+  if (/^[A-Za-z0-9_-]{11}$/.test(value)) return value;
+  try {
+    const url = new URL(value.startsWith("http") ? value : "https://" + value);
+    if (url.hostname.endsWith("youtu.be")) return url.pathname.slice(1).split("/")[0];
+    if (url.searchParams.get("v")) return url.searchParams.get("v");
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (["shorts", "embed", "live", "v"].includes(parts[0])) return parts[1];
+  } catch (e) { /* не ссылка */ }
+  return null;
+}
+
+async function load(id) {
+  current = id;
+  history.replaceState(null, "", "?v=" + encodeURIComponent(id));
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  $("title").textContent = "Загружаю…";
+  $("sub").textContent = id;
+  $("qualities").replaceChildren();
+  setVeil("Получаю адреса видео…", { busy: true });
+  let data;
+  try {
+    const response = await fetch("/api/video/" + encodeURIComponent(id));
+    data = await response.json();
+  } catch (e) {
+    setVeil("Плеер не отвечает: " + e.message, { error: true });
+    return;
+  }
+  if (!data.ok) {
+    setVeil(data.error || "Не удалось открыть видео", { error: true });
+    return;
+  }
+  $("title").textContent = data.title || id;
+  $("sub").textContent = [data.channel, data.duration ? fmt(data.duration) : null]
+    .filter(Boolean).join(" · ");
+  const heights = (data.heights && data.heights.length ? data.heights : data.ladder) || [];
+  const keys = new Set(heights.map((h) => h + "p"));
+  const chips = [{ key: "max", label: "Максимум" }]
+    .concat(heights.filter((h) => keys.has(h + "p")).map((h) => ({ key: h + "p", label: h + "p" })));
+  $("qualities").replaceChildren(...chips.map((chip) => {
+    const button = document.createElement("button");
+    button.className = "ghost";
+    button.textContent = chip.label;
+    button.dataset.key = chip.key;
+    button.addEventListener("click", () => play(data.links[chip.key], chip.key, button));
+    return button;
+  }));
+  const preferred = localStorage.getItem("youmax.quality") || "max";
+  const chip = chips.find((item) => item.key === preferred) || chips[0];
+  const button = [...$("qualities").children].find((item) => item.dataset.key === chip.key);
+  play(data.links[chip.key], chip.key, button);
+}
+
+function play(src, key, button) {
+  const seconds = video.currentTime || 0;
+  [...$("qualities").children].forEach((item) => item.classList.toggle("on", item === button));
+  localStorage.setItem("youmax.quality", key);
+  if (!src) {
+    setVeil("Ссылка не подписана — проверьте MEDIA_SECRET", { error: true });
+    return;
+  }
+  setVeil("Открываю " + (key === "max" ? "максимум" : key) + "…", { busy: true });
+  video.src = src;
+  video.load();
+  const started = video.play();
+  if (started && started.catch) {
+    started.catch(() => setVeil("Нажмите ▶ — браузер ждёт жеста для звука", { error: false }));
+  }
+  const resume = () => {
+    if (seconds > 1) video.currentTime = seconds;
+    video.removeEventListener("loadedmetadata", resume);
+  };
+  video.addEventListener("loadedmetadata", resume);
+}
+
+video.addEventListener("playing", () => { veil.hidden = true; });
+video.addEventListener("waiting", () => setVeil("Буферизую…", { busy: true }));
+video.addEventListener("error", () => {
+  const code = video.error ? video.error.code : 0;
+  setVeil(code === 4 ? "Этот формат браузер не играет — выберите другое качество"
+                     : "Поток прервался — нажмите «Повторить»", { error: true });
+});
+
+function fmt(seconds) {
+  const m = Math.floor(seconds / 60), s = seconds % 60;
+  return m + ":" + String(s).padStart(2, "0");
+}
+
+$("openForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const id = videoId($("link").value);
+  if (!id) { setVeil("Не похоже на ссылку YouTube", { error: true }); return; }
+  load(id);
+});
+
+fetch("/healthz").then((r) => r.json()).then((data) => {
+  const p = data.proxies || {};
+  $("proxyBadge").textContent = "прокси: " + (p.current ? "активен" : "") + " " + (p.alive || 0) + "/" + (p.total || 0);
+  $("proxyBadge").title = JSON.stringify(p);
+}).catch(() => {});
+
+const initial = new URLSearchParams(location.search).get("v");
+if (initial) { $("link").value = initial; load(initial); }
+</script>
+</body>
+</html>

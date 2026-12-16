@@ -34,6 +34,9 @@ from downloader import (
     human_size,
 )
 from maxapi import MaxApiError, MaxClient
+from store import Store, default_db_path
+
+from catalog import CATEGORY_TITLES, Catalog
 
 log = logging.getLogger("maxbot")
 
@@ -52,6 +55,10 @@ YT_THUMB_FALLBACKS = (
 )
 # Минимальная площадь обложки (пиксели), ниже которой считаем её «маленькой».
 THUMB_MIN_AREA = 640 * 480
+# Фрагмент ролика: «1:30-2:00», «90-150», «0:45-1:00» — пришлют кусок видео.
+FRAGMENT_RE = re.compile(
+    r"^(?P<start>\d{1,2}(?::\d{1,2}){0,2})\s*[-—–]\s*(?P<end>\d{1,2}(?::\d{1,2}){0,2})$"
+)
 # Предел длины подписи к обложке: в MAX это текст сообщения с картинкой.
 COVER_CAPTION_LIMIT = 1024
 # Плашка прогресса: одно сообщение, не чаще раза в PROGRESS_INTERVAL секунд.
@@ -63,6 +70,22 @@ HINT_TEXT = (
     "• пришлите <b>ссылку</b> — https://youtu.be/…, https://vk.com/video… — скачаю файлом\n"
     "• напишите <b>название</b> — найду ролики на YouTube и покажу лентой"
 )
+
+# --- дизайн-слой ------------------------------------------------------------
+#
+# Правила: красный — только главное действие, эмодзи-иконки постоянны,
+# максимум три строки текста до кнопок, метаданные серым через точку.
+
+WATCH_HEIGHT = 720  # качество быстрого просмотра «▶ Смотреть»
+WATCH_FALLBACK = (480, 360)
+FEED_PAGE_SIZE = 8
+CATEGORY_ORDER = ("all", "music", "games", "news", "movies", "tech")
+LIBRARY_ICONS = {"history": "🕘", "saved": "💾", "liked": "❤️"}
+LIBRARY_TITLES = {
+    "history": "🕘 История",
+    "saved": "💾 Смотреть позже",
+    "liked": "❤️ Понравившиеся",
+}
 
 
 # --- настройки ------------------------------------------------------------
@@ -246,75 +269,74 @@ def cover_attachment(url: str) -> dict[str, Any]:
 
 def start_text(max_mb: int) -> str:
     return (
-        "👋 <b>Привет!</b>\n\n"
-        "Пришлите <b>ссылку на видео</b> — скачаю и отправлю файлом прямо в чат.\n"
-        "Или напишите <b>название</b> — найду его на YouTube и покажу лентой.\n\n"
-        "• <b>YouTube</b> — youtube.com, youtu.be, Shorts\n"
-        "• <b>VK Видео</b> — vk.com/video…, vkvideo.ru\n"
-        "• другие сайты — если yt-dlp умеет их скачивать\n\n"
-        f"Лимит MAX — {max_mb} МБ на видео. Длинный ролик в высоком качестве может не поместиться — "
-        "тогда выберите качество ниже."
+        "<b>Youmax</b>\n"
+        "YouTube в MAX: смотрите и скачивайте видео прямо в чате.\n\n"
+        "…или просто напишите название видео"
     )
 
 
 def hint_keyboard() -> list[list[dict[str, Any]]]:
-    return [[
-        {"type": "callback", "text": "🔍 Поиск по названию", "payload": "search"},
-        {"type": "link", "text": "📺 VK Видео", "url": "https://vkvideo.ru"},
-    ]]
+    """Стартовый экран: 4 больших кнопки сеткой 2×2 — как на макете."""
+    return [
+        [
+            {"type": "callback", "text": "🔥 Тренды", "payload": "trend|all"},
+            {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
+        ],
+        [
+            {"type": "callback", "text": "⚡ Shorts", "payload": "shorts"},
+            {"type": "callback", "text": "📚 Библиотека", "payload": "library"},
+        ],
+    ]
 
 
 def build_card(session: "Session", limit_mb: int = 240) -> tuple[str, list[list[dict[str, Any]]]]:
-    """Текст карточки и клавиатура.
+    """Текст карточки и клавиатура в стиле YouTube.
 
-    Карточка — обычное сообщение бота: название, канал, длительность, просмотры
-    и кнопки. Плеера в MAX нет, поэтому «Смотреть» ведёт на watch-страницу
-    YouTube, а качества скачивают ролик и присылают его файлом в чат.
+    Структура: заголовок ≤ 2 строк, метаданные серым через точку, максимум
+    три строки до кнопок. Красный (главное действие) — «▶ Смотреть».
     """
     info = session.info
     lines = [f"<b>{html.escape(info.title)}</b>"]
-    if info.uploader:
-        lines.append(f"📺 {html.escape(info.uploader)}")
     meta = [
         html.escape(value)
-        for value in (human_duration(info.duration), human_views(info.view_count))
+        for value in (info.uploader, human_duration(info.duration), human_views(info.view_count))
         if value
     ]
     if meta:
         lines.append(" · ".join(meta))
     if info.is_live:
-        lines.append("🔴 Прямой эфир — скачивание может не сработать")
+        lines.append("🔴 Прямой эфир")
+    elif info.will_be_too_large(limit_mb):
+        lines.append(f"⚠️ Длинный ролик: высоким качеством может не влезть в {limit_mb} МБ")
 
     heights = pick_heights(info.heights)
-    if heights:
-        lines.extend(["", "Выберите качество — пришлю видео файлом:"])
-    else:
-        lines.extend(["", "Пришлю лучшее доступное качество:"])
-
-    if info.will_be_too_large(limit_mb):
-        lines.extend([
-            "",
-            f"⚠️ Видео длинное: в высоком качестве файл может превысить {limit_mb} МБ.",
-            "Если так выйдет — пришлю в меньшем качестве.",
-        ])
-
     rows: list[list[dict[str, Any]]] = []
-    buttons = [
-        {"type": "callback", "text": f"📥 {height}p", "payload": f"dl|{session.sid}|{height}"}
-        for height in heights
-    ]
-    rows.extend(buttons[index:index + 3] for index in range(0, len(buttons), 3))
-    if not buttons:
-        rows.append([{"type": "callback", "text": "📥 Скачать", "payload": f"dl|{session.sid}"}])
+    # Главное действие: быстрая 720p-версия для плеера MAX (стримит в чате).
     rows.append([
-        {"type": "callback", "text": "🎵 Только звук", "payload": f"au|{session.sid}"},
-        {"type": "callback", "text": "🎬 Похожие", "payload": f"rel|{session.sid}"},
+        {"type": "callback", "text": "▶ Смотреть", "payload": f"watch|{session.sid}"},
+        {"type": "callback", "text": "⬇ Скачать", "payload": f"dl|{session.sid}"},
     ])
-    if not session.info.is_known:
-        rows.append([
-            {"type": "callback", "text": "⬅️ Другая ссылка", "payload": "home"},
-            {"type": "callback", "text": "ℹ️ Помощь", "payload": "help"},
-        ])
+    quality_buttons = [
+        {"type": "callback", "text": f"{height}p", "payload": f"dl|{session.sid}|{height}"}
+        for height in heights
+        if height > 720
+    ]
+    if quality_buttons:
+        rows.append(quality_buttons[:3])
+    rows.append([
+        {"type": "callback", "text": "🎵 MP3", "payload": f"au|{session.sid}"},
+        {"type": "callback", "text": "💬 Коммент.", "payload": f"cm|{session.sid}"},
+        {"type": "callback", "text": "📺 Канал", "payload": f"chan|{session.sid}"},
+    ])
+    rows.append([
+        {"type": "callback", "text": "✂ Фрагмент", "payload": f"cut|{session.sid}"},
+        {"type": "callback", "text": "💾 Позже", "payload": f"later|{session.sid}"},
+        {"type": "callback", "text": "❤", "payload": f"like|{session.sid}"},
+    ])
+    rows.append([
+        {"type": "callback", "text": "🎬 Похожие", "payload": f"rel|{session.sid}"},
+        {"type": "link", "text": "🔗 Ссылка", "url": safe_url(watch_url(session)) or session.url},
+    ])
     return fit_lines(lines), rows
 
 
@@ -421,6 +443,11 @@ class VideoBot:
         self._ytdlp.search_fallback = self._titles.get
         self._semaphore = asyncio.Semaphore(settings.concurrency)
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._store = Store(default_db_path())
+        self._catalog = Catalog(ytdlp)
+        # Последняя открытая карточка на пользователя — чтобы фрагмент «1:30-2:00»,
+        # присланный текстом, знал, о каком ролике речь.
+        self._last_session: dict[int, str] = {}
 
     # --- события -----------------------------------------------------------
 
@@ -456,6 +483,11 @@ class VideoBot:
             return
         target = resolve_target(message)
         command = text.split(maxsplit=1)[0].lower().split("@")[0]
+        # «1:30-2:00» — запрос фрагмента последнего открытого ролика.
+        fragment = FRAGMENT_RE.match(text)
+        if fragment:
+            await self._on_fragment(target, fragment.group("start"), fragment.group("end"))
+            return
         if command in {"/start", "/help"}:
             await self._send_start(target)
             return
@@ -489,8 +521,8 @@ class VideoBot:
         if action == "search":
             await self._api.send_message(
                 **target,
-                text="🔍 <b>Поиск по названию</b>\n\nНапишите название видео — покажу ленту результатов.",
-                keyboard=[[{"type": "callback", "text": "⬅️ Назад", "payload": "home"}]],
+                text="🔍 <b>Поиск</b>\n\nНапишите название видео — покажу ленту результатов.",
+                keyboard=[[{"type": "callback", "text": "⬅ Назад", "payload": "home"}]],
             )
             return
         if action == "home":
@@ -499,15 +531,98 @@ class VideoBot:
         if action == "help":
             await self._api.send_message(**target, text=HINT_TEXT, keyboard=hint_keyboard())
             return
+        if action == "trend":
+            category = sid or "all"
+            self._spawn(self._send_trending(target, category, page=1))
+            return
+        if action == "trendpage":
+            category, page = sid or "all", int(value or 1)
+            self._spawn(self._send_trending(target, category, page=page))
+            return
+        if action == "shorts":
+            self._spawn(self._send_shorts(target))
+            return
+        if action == "library":
+            self._spawn(self._send_library(target))
+            return
+        user_id = target.get("user_id") or target.get("chat_id") or 0
+        if action == "lib":
+            self._spawn(self._send_library_list(target, user_id, sid or "history"))
+            return
+        if action == "clearhistory":
+            self._store.clear_history(user_id)
+            await self._api.send_message(**target, text="🕘 История очищена.")
+            return
         session = self._sessions.get(sid)
         if session is None:
             await self._api.send_message(**target, text="Сессия устарела — пришлите ссылку ещё раз.")
             return
-
+        video_item = {
+            "video_id": session.info.video_id,
+            "title": session.info.title,
+            "channel": session.info.uploader,
+            "url": session.url,
+        }
+        if action == "sub":
+            channel_id = sid
+            subscribed = self._store.is_subscribed(user_id, channel_id)
+            if subscribed:
+                self._store.unsubscribe(user_id, channel_id)
+                note = "❌ Подписка отключена"
+            else:
+                self._store.subscribe(user_id, channel_id, value or "")
+                note = "✅ Подписка включена — буду присылать новые видео"
+            if callback_id:
+                with contextlib.suppress(MaxApiError):
+                    await self._api.answer_callback(callback_id, notification=note)
+            return
         if action == "menu":
             await self._send_card(target, session)
         elif action == "rel":
             await self._send_recommendations(target, session)
+        elif action == "watch":
+            # Плеер MAX: 720p-версия как видеовложение — стримит прямо в чате.
+            message_id = None
+            self._spawn(self._run_job(target, message_id, session, height=self._pick_watch_height(session), audio=False))
+        elif action == "cm":
+            self._spawn(self._send_comments(target, session))
+        elif action == "chan":
+            self._spawn(self._send_channel(target, session))
+        elif action == "later":
+            if session.info.video_id:
+                if self._store.in_saved(user_id, session.info.video_id):
+                    self._store.remove_saved(user_id, session.info.video_id)
+                    note = "💾 Убрал из «Смотреть позже»"
+                else:
+                    self._store.add_saved(user_id, video_item)
+                    note = "💾 Сохранено в «Смотреть позже»"
+                if callback_id:
+                    with contextlib.suppress(MaxApiError):
+                        await self._api.answer_callback(callback_id, notification=note)
+            else:
+                await self._api.send_message(**target, text="💾 Этот ролик нельзя сохранить.")
+            return
+        elif action == "like":
+            if session.info.video_id:
+                if self._store.in_liked(user_id, session.info.video_id):
+                    self._store.remove_liked(user_id, session.info.video_id)
+                    note = "❤ Убрал из «Понравившихся»"
+                else:
+                    self._store.add_liked(user_id, video_item)
+                    note = "❤ Добавлено в «Понравившиеся»"
+                if callback_id:
+                    with contextlib.suppress(MaxApiError):
+                        await self._api.answer_callback(callback_id, notification=note)
+            else:
+                await self._api.send_message(**target, text="❤ Этот ролик нельзя лайкнуть.")
+            return
+        elif action == "cut":
+            await self._api.send_message(
+                **target,
+                text="✂ <b>Фрагмент</b>\n\nОтветьте на это сообщение в формате <code>от-до</code>, "
+                     "например <code>1:30-2:00</code> — пришлю этот кусок видео.",
+            )
+            return
         elif action == "dl":
             height = int(value) if value and value.isdigit() else None
             if height is None:
@@ -541,6 +656,12 @@ class VideoBot:
         if info.video_id and info.title:
             self._titles[info.video_id] = info.title
         session = self._new_session(link, info)
+        user_id = target.get("user_id") or target.get("chat_id") or 0
+        if user_id and info.video_id:
+            self._store.add_history(int(user_id), {
+                "video_id": info.video_id, "title": info.title,
+                "channel": info.uploader, "url": watch_url(session),
+            })
         await self._send_card(target, session)
 
     async def _send_unavailable(self, target: dict[str, int], link: str, reason: str) -> None:
@@ -571,6 +692,9 @@ class VideoBot:
         """
         await self._send_cover(target, session)
         text, keyboard = build_card(session, self._settings.max_video_mb)
+        user_key = target.get("user_id") or target.get("chat_id") or 0
+        if user_key:
+            self._last_session[int(user_key)] = session.sid
         try:
             await self._api.send_message(**target, text=text, keyboard=keyboard)
         except MaxApiError as exc:
@@ -611,14 +735,18 @@ class VideoBot:
         *,
         height: int | None,
         audio: bool,
+        section: tuple[str, str] | None = None,
     ) -> None:
-        label = "аудио" if audio else (f"{height}p" if height else "лучшее качество")
+        label = "фрагмент" if section else ("аудио" if audio else (f"{height}p" if height else "лучшее качество"))
         work = self._settings.work_dir / uuid.uuid4().hex
         work.mkdir(parents=True, exist_ok=True)
         try:
             await self._safe_render(target, message_id, f"⏳ Скачиваю {label}…")
             async with self._semaphore:
-                path = await self._fetch(session, work, target, message_id, label, height=height, audio=audio)
+                path = await self._fetch(
+                    session, work, target, message_id, label,
+                    height=height, audio=audio, section=section,
+                )
             size = path.stat().st_size
             too_big = not audio and size > self._settings.max_video_mb * 1024 * 1024
             kind = "audio" if audio else ("file" if too_big else "video")
@@ -715,6 +843,7 @@ class VideoBot:
         *,
         height: int | None,
         audio: bool,
+        section: tuple[str, str] | None = None,
     ) -> Path:
         max_bytes = (self._settings.max_audio_mb if audio else self._settings.max_video_mb) * 1024 * 1024
         if audio and session.info.duration and session.info.duration > 3600:
@@ -732,7 +861,7 @@ class VideoBot:
             try:
                 return await self._ytdlp.download(
                     session.url, work, height=attempt, max_bytes=max_bytes,
-                    audio_only=audio, progress=progress,
+                    audio_only=audio, progress=progress, section=section,
                 )
             except TooLarge as exc:
                 log.info("Аудио не влезло при %sp: %s — пробую ниже", attempt, exc)
@@ -740,7 +869,74 @@ class VideoBot:
                     raise
         raise DownloadError("Не удалось скачать видео.")
 
+    async def _on_fragment(self, target: dict[str, int], start: str, end: str) -> None:
+        """«1:30-2:00» → кусок последнего открытого ролика."""
+        user_key = target.get("user_id") or target.get("chat_id") or 0
+        sid = self._last_session.get(int(user_key)) or ""
+        session = self._sessions.get(sid)
+        if session is None:
+            await self._api.send_message(
+                **target,
+                text="✂ Сначала откройте ролик — пришлите ссылку или найдите поиском.",
+            )
+            return
+        self._spawn(self._run_job(
+            target, None, session, height=None, audio=False, section=(start, end),
+        ))
+
     # --- служебное ---------------------------------------------------------
+
+    async def watch_subscriptions(self, interval: float = 1800.0) -> None:
+        """Фоновый воркер подписок: раз в interval проверяет каналы и уведомляет.
+
+        Первая проверка только запоминает последнее видео, чтобы не забивать
+        чат старьём после подписки; уведомления — начиная со следующей.
+        """
+        await asyncio.sleep(30)  # даём боту подняться
+        while True:
+            try:
+                subscriptions = self._store.channels_to_check()
+                by_channel: dict[str, list[tuple[int, str]]] = {}
+                for user_id, channel_id, _title, last_video in subscriptions:
+                    by_channel.setdefault(channel_id, []).append((user_id, last_video))
+                for channel_id, subscribers in by_channel.items():
+                    try:
+                        items = await self._catalog.channel(channel_id, limit=5)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if not items:
+                        continue
+                    newest = items[0]
+                    for user_id, last_video in subscribers:
+                        if not last_video:
+                            self._store.mark_last_video(user_id, channel_id, newest.video_id or "")
+                            continue
+                        if newest.video_id and newest.video_id != last_video:
+                            await self._send_feed(
+                                {"user_id": user_id}, [newest],
+                                title="<b>📺 Новое видео на канале</b>",
+                            )
+                            self._store.mark_last_video(user_id, channel_id, newest.video_id)
+            except Exception:  # noqa: BLE001
+                log.exception("Воркер подписок ошибился, продолжаю")
+            await asyncio.sleep(interval)
+
+    def _pick_watch_height(self, session: Session) -> int | None:
+        """Качество для «▶ Смотреть»: 720p, а если файл не влезет в MAX — ниже."""
+        info = session.info
+        limit_mb = self._settings.max_video_mb
+        for height in (WATCH_HEIGHT, *WATCH_FALLBACK):
+            if info.heights and height > max(info.heights):
+                continue
+            candidate = MediaInfo(
+                url=info.url, title=info.title, duration=info.duration,
+                heights=[height], source=info.source,
+            )
+            if not candidate.estimated_bytes() or not candidate.will_be_too_large(limit_mb):
+                return height
+        # Даже оценка сверху в лимит не влезает — пробуем 720p как есть:
+        # слишком большой файл MAX всё равно уйдёт документом.
+        return WATCH_HEIGHT
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -817,6 +1013,142 @@ class VideoBot:
             keyboard=hint_keyboard(),
         )
 
+    # --- тренды, shorts, библиотека, комментарии, канал -----------------------
+
+    async def _send_trending(self, target: dict[str, int], category: str, *, page: int) -> None:
+        """Тренды/категория: чипы категорий + карточная лента с пагинацией."""
+        title = CATEGORY_TITLES.get(category) or CATEGORY_TITLES["all"]
+        items = await self._catalog.trending(category, limit=FEED_PAGE_SIZE, page=page)
+        if not items:
+            await self._api.send_message(
+                **target,
+                text=f"😔 {title}: не удалось получить ленту. Попробуйте позже.",
+                keyboard=[[{"type": "callback", "text": "⬅ Меню", "payload": "home"}]],
+            )
+            return
+        header = title if page == 1 else f"{title} · стр. {page}"
+        await self._send_feed(
+            target, items, title=f"<b>{header}</b>",
+            footer=self._trend_footer(category, page, bool(items)),
+            chips=CATEGORY_ORDER, active_chip=category,
+        )
+
+    def _trend_footer(self, category: str, page: int, has_items: bool) -> list[list[dict[str, Any]]]:
+        rows: list[list[dict[str, Any]]] = []
+        if page > 1:
+            rows.append([
+                {"type": "callback", "text": "‹ Назад", "payload": f"trendpage|{category}|{page - 1}"},
+                {"type": "callback", "text": "Ещё ›", "payload": f"trendpage|{category}|{page + 1}"},
+            ])
+        else:
+            rows.append([
+                {"type": "callback", "text": "Ещё ›", "payload": f"trendpage|{category}|{page + 1}"},
+            ])
+        rows.append([{"type": "callback", "text": "⬅ Меню", "payload": "home"}])
+        return rows
+
+    async def _send_shorts(self, target: dict[str, int]) -> None:
+        items = await self._catalog.shorts("", limit=FEED_PAGE_SIZE)
+        if not items:
+            await self._api.send_message(
+                **target,
+                text="⚡ Shorts сейчас не отвечают — попробуйте позже.",
+                keyboard=[[{"type": "callback", "text": "⬅ Меню", "payload": "home"}]],
+            )
+            return
+        await self._send_feed(target, items, title="<b>⚡ Shorts</b>")
+
+    async def _send_library(self, target: dict[str, int]) -> None:
+        await self._api.send_message(
+            **target,
+            text="📚 <b>Библиотека</b>",
+            keyboard=[
+                [{"type": "callback", "text": "🕘 История", "payload": "lib|history"},
+                 {"type": "callback", "text": "💾 Позже", "payload": "lib|saved"}],
+                [{"type": "callback", "text": "❤ Понравившиеся", "payload": "lib|liked"}],
+                [{"type": "callback", "text": "⬅ Меню", "payload": "home"}],
+            ],
+        )
+
+    async def _send_library_list(self, target: dict[str, int], user_id: int, kind: str) -> None:
+        rows_map = {
+            "history": self._store.history,
+            "saved": self._store.saved,
+            "liked": self._store.liked,
+        }
+        rows = (rows_map.get(kind) or self._store.history)(user_id)
+        title = LIBRARY_TITLES.get(kind) or LIBRARY_TITLES["history"]
+        if not rows:
+            await self._api.send_message(
+                **target,
+                text=f"{title}\n\nПока пусто — откройте любое видео.",
+                keyboard=[[{"type": "callback", "text": "⬅ Библиотека", "payload": "library"}]],
+            )
+            return
+        items = [
+            MediaInfo(
+                url=row.url, title=row.title, uploader=row.channel,
+                duration=0, thumbnail="", heights=[], source="youtube",
+                video_id=row.video_id,
+            )
+            for row in rows
+        ]
+        footer: list[list[dict[str, Any]]] = [
+            [{"type": "callback", "text": "⬅ Библиотека", "payload": "library"}]
+        ]
+        if kind == "history":
+            footer.append([{"type": "callback", "text": "🗑 Очистить историю", "payload": "clearhistory"}])
+        await self._send_feed(target, items, title=f"<b>{title}</b>", footer=footer)
+
+    async def _send_comments(self, target: dict[str, int], session: Session) -> None:
+        video_id = session.info.video_id or youtube_video_id(session.url)
+        if not video_id:
+            await self._api.send_message(**target, text="💬 Для этого источника комментариев нет.")
+            return
+        try:
+            items = await self._catalog.comments(f"https://www.youtube.com/watch?v={video_id}")
+        except DownloadError as exc:
+            await self._api.send_message(**target, text=f"💬 {html.escape(exc.user_message)}")
+            return
+        if not items:
+            await self._api.send_message(**target, text="💬 Комментариев нет или они закрыты.")
+            return
+        lines = ["💬 <b>Топ-комментарии</b>", ""]
+        for item in items:
+            text = html.escape(item["text"][:200])
+            author = html.escape(item["author"] or "Аноним")
+            likes = item.get("likes") or "0"
+            lines.append(f"<b>{author}</b> · 👍 {likes}\n{text}")
+            lines.append("")
+        await self._api.send_message(
+            **target,
+            text=fit_lines(lines),
+            keyboard=[[{"type": "callback", "text": "⬅ Карточка", "payload": f"menu|{session.sid}"}]],
+        )
+
+    async def _send_channel(self, target: dict[str, int], session: Session) -> None:
+        """Свежие видео канала карточки + кнопка подписки."""
+        info = session.info
+        channel_id = info.channel_id or ("@" + re.sub(r"\s+", "", info.uploader) if info.uploader else "")
+        items = await self._catalog.channel(channel_id, limit=FEED_PAGE_SIZE) if channel_id else []
+        if not items:
+            await self._api.send_message(
+                **target,
+                text=f"📺 Не удалось открыть канал {html.escape(info.uploader or '')}.",
+                keyboard=[[{"type": "callback", "text": "⬅ Карточка", "payload": f"menu|{session.sid}"}]],
+            )
+            return
+        channel_key = info.channel_id or channel_id
+        subscribed = self._store.is_subscribed(target.get("user_id") or 0, channel_key)
+        await self._send_feed(
+            target, items, title=f"<b>📺 {html.escape(info.uploader or 'Канал')}</b>",
+            footer=[[{
+                "type": "callback",
+                "text": "✅ Вы подписаны" if subscribed else "➕ Подписаться",
+                "payload": f"sub|{channel_key}|{html.escape(info.uploader or '')}",
+            }], [{"type": "callback", "text": "⬅ Карточка", "payload": f"menu|{session.sid}"}]],
+        )
+
     # --- лента рекомендаций и поиск ----------------------------------------
 
     async def _send_feed(
@@ -827,17 +1159,20 @@ class VideoBot:
         title: str,
         sid: str = "",
         query: str = "",
+        footer: list[list[dict[str, Any]]] | None = None,
+        chips: tuple[str, ...] = (),
+        active_chip: str = "",
     ) -> None:
-        """Лента рекомендаций: обложка первого ролика + список в тексте.
+        """Лента: обложка первого ролика + нумерованный список + кнопки-цифры.
 
         YouTube нельзя встроить в сообщение MAX, поэтому лента — это нумерованный
         список (позиция, название, канал, длительность, просмотры) на обложке
-        самого ролика и кнопки «1», «2», … для скачивания любого из них.
+        самого ролика и кнопки «1», «2», … для открытия карточки любого из них.
         """
         if not items:
             await self._api.send_message(**target, text=title, keyboard=[[
                 {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
-                {"type": "callback", "text": "⬅️ Назад", "payload": "home"},
+                {"type": "callback", "text": "⬅ Меню", "payload": "home"},
             ]])
             return
 
@@ -869,15 +1204,27 @@ class VideoBot:
                 lines.append(f'<a href="{link}">{label}</a>')
             lines.append("")
 
+        rows: list[list[dict[str, Any]]] = []
+        # Чипы категорий — только в трендах; активная категория — первая в ряду.
+        if chips:
+            for chunk_start in range(0, len(chips), 3):
+                chunk = chips[chunk_start:chunk_start + 3]
+                rows.append([
+                    {"type": "callback",
+                     "text": ("• " if chip == active_chip else "") + CATEGORY_TITLES.get(chip, chip).split(" ", 1)[1],
+                     "payload": f"trend|{chip}"}
+                    for chip in chunk
+                ])
         # Кнопки-цифры: payload вида dl|<feed_sid><NN>, где sid — ключ сессии.
         numbered = [
-            {"type": "callback", "text": str(index), "payload": f"dl|{feed_sid}{index:02d}"}
+            {"type": "callback", "text": str(index), "payload": f"menu|{feed_sid}{index:02d}"}
             for index in range(1, len(items) + 1)
         ]
-        rows = [numbered[index:index + 5] for index in range(0, len(numbered), 5)]
-        rows.append([
+        rows.extend(numbered[index:index + 5] for index in range(0, len(numbered), 5))
+        rows.extend(footer or [[
             {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
-        ])
+            {"type": "callback", "text": "⬅ Меню", "payload": "home"},
+        ]])
         if first.thumbnail:
             with contextlib.suppress(MaxApiError):
                 # title — это уже готовая разметка (с <b> и т. п.), её не экранируем.
@@ -1032,6 +1379,7 @@ async def run_polling(settings: Settings) -> None:
         me = await api.get_me()
         log.info("Бот %s (@%s) на связи", me.get("name"), me.get("username"))
         bot = VideoBot(api, build_ytdlp(settings), settings)
+        bot._spawn(bot.watch_subscriptions())
         await bot.run_forever()
 
 
@@ -1062,13 +1410,14 @@ async def run_webhook(settings: Settings) -> None:
         # останавливать сервер: Render убил бы сервис, и в логах был бы не
         # диагноз, а «application failed to boot».
         if api is None or bot is None:
-            log.error("MAX_BOT_TOKEN не задан — работает только мини-приложение")
+            log.error("MAX_BOT_TOKEN не задан — работает только страница")
             return
         try:
             me = await api.get_me()
             log.info("Webhook-бот %s (@%s) на связи", me.get("name"), me.get("username"))
         except Exception as exc:  # noqa: BLE001
             log.error("API MAX недоступен (проверьте MAX_BOT_TOKEN): %s", exc)
+        bot._spawn(bot.watch_subscriptions())
         try:
             url = await auto_subscribe(api, settings)
         except Exception as exc:  # noqa: BLE001

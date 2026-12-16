@@ -86,6 +86,9 @@ class MediaInfo:
     webpage_url: str | None = None
     # Площадь обложки в пикселях — чтобы выбрать самый крупный вариант.
     thumbnail_area: int = 0
+    # Идентификатор канала (UC…) — по нему работают подписки, имя канала для
+    # этого не годится: оно может меняться или совпадать у разных каналов.
+    channel_id: str = ""
 
     def __post_init__(self) -> None:
         if not self.source or self.source == "other":
@@ -339,14 +342,21 @@ class YtDlp:
             video_id=str(data.get("id") or ""),
             webpage_url=data.get("webpage_url") or None,
             thumbnail_area=thumb_area,
+            channel_id=str(data.get("channel_id") or data.get("uploader_id") or ""),
         )
 
-    async def search(self, query: str, limit: int = 6) -> list[MediaInfo]:
-        """Поиск на YouTube через yt-dlp (flat: без полной загрузки форматов)."""
+    async def search(self, query: str, limit: int = 6, *, page: int = 1) -> list[MediaInfo]:
+        """Поиск на YouTube через yt-dlp (flat: без полной загрузки форматов).
+
+        Страницы имитируются увеличением выборки: yt-dlp не умеет смещение,
+        поэтому для страницы N берём limit*page и отрезаем начало.
+        """
         query = " ".join((query or "").split())[:120]
         if not query:
             return []
-        target = f"ytsearch{limit}:{query}"
+        page = max(1, page)
+        fetch = min(limit * page + limit, 60)
+        target = f"ytsearch{fetch}:{query}"
         try:
             stdout = await asyncio.wait_for(
                 self._run(target, ["--flat-playlist", "--dump-single-json", "--skip-download", target]),
@@ -354,7 +364,81 @@ class YtDlp:
             )
         except asyncio.TimeoutError:
             raise SourceUnavailable("Поиск не успел ответить. Попробуйте позже.") from None
-        return _flat_entries(stdout)
+        items = _flat_entries(stdout)
+        if page > 1:
+            items = items[(page - 1) * limit:]
+        return items[:limit]
+
+    async def list_url(self, url: str, limit: int = 10, *, page: int = 1,
+                       extra: list[str] | None = None) -> list[MediaInfo]:
+        """Плоская лента любого списка: тренды, канал, плейлист, shorts.
+
+        Страницы — тем же приёмом, что и в поиске: больше выборки, отрезать
+        начало. Плейлисты без флага --no-playlist не раскрываются.
+        """
+        page = max(1, page)
+        fetch = min(limit * page + limit, 120)
+        args = [
+            "--flat-playlist", "--dump-single-json", "--skip-download",
+            "--playlist-end", str(fetch), *(extra or []), url,
+        ]
+        try:
+            stdout = await asyncio.wait_for(
+                self._run(url, args, no_playlist=False), timeout=90,
+            )
+        except asyncio.TimeoutError:
+            raise SourceUnavailable("Список не успел ответить. Попробуйте позже.") from None
+        items = _flat_entries(stdout)
+        if page > 1:
+            items = items[(page - 1) * limit:]
+        return items[:limit]
+
+    async def channel(self, channel: str, limit: int = 10, *, page: int = 1) -> list[MediaInfo]:
+        """Свежие видео канала по имени (@handle), id или ссылке."""
+        channel = (channel or "").strip()
+        if not channel:
+            return []
+        if channel.startswith(("http://", "https://")):
+            url = channel
+        elif channel.startswith("@") or channel.startswith("UC"):
+            url = f"https://www.youtube.com/{channel if channel.startswith('@') else 'channel/' + channel}"
+        else:
+            url = f"https://www.youtube.com/@{channel}"
+        return await self.list_url(url, limit, page=page)
+
+    async def comments(self, video_url: str, limit: int = 8) -> list[dict[str, str]]:
+        """Топ-комментарии: yt-dlp умеет их доставать вместе с метаданными.
+
+        Комментарии — тяжёлый запрос, поэтому ограничиваем выборку на стороне
+        YouTube (--extractor-args) и не отдаём больше limit.
+        """
+        args = [
+            "--dump-single-json", "--skip-download", "--write-comments",
+            "--no-write-comments",
+            "--extractor-args", f"youtube:max_comments={limit},0,1,none;comment_sort=top",
+            video_url,
+        ]
+        try:
+            stdout = await asyncio.wait_for(self._run(video_url, args), timeout=120)
+        except asyncio.TimeoutError:
+            raise SourceUnavailable("Комментарии не успели загрузиться.") from None
+        try:
+            data = json.loads(stdout.decode("utf-8", "replace"))
+        except json.JSONDecodeError as exc:
+            raise SourceUnavailable("Не удалось разобрать комментарии") from exc
+        result: list[dict[str, str]] = []
+        for item in data.get("comments") or []:
+            text = (item.get("text") or "").strip()
+            if not text:
+                continue
+            result.append({
+                "author": str(item.get("author") or ""),
+                "text": text,
+                "likes": str(item.get("like_count") or 0),
+            })
+            if len(result) >= limit:
+                break
+        return result
 
     async def recommendations(self, video_id: str, limit: int = 8) -> list[MediaInfo]:
         """Похожие видео: YouTube-микс RD<id> отдаёт ленту рекомендаций.
@@ -414,8 +498,13 @@ class YtDlp:
         max_bytes: int,
         audio_only: bool = False,
         progress: Callable[[float], None] | None = None,
+        section: tuple[str, str] | None = None,
     ) -> Path:
-        """Скачать файл в dest и вернуть путь. Бросает TooLarge при превышении max_bytes."""
+        """Скачать файл в dest и вернуть путь. Бросает TooLarge при превышении max_bytes.
+
+        section — («1:30», «2:00»): качаем только этот кусок (--download-sections),
+        фрагменты обычно в 10–100 раз меньше целого ролика.
+        """
         dest.mkdir(parents=True, exist_ok=True)
         last: DownloadError | None = None
         for route in self._routes():
@@ -423,6 +512,7 @@ class YtDlp:
                 return await self._download_via(
                     url, dest, route,
                     height=height, max_bytes=max_bytes, audio_only=audio_only, progress=progress,
+                    section=section,
                 )
             except BlockedError as exc:
                 # Этот IP YouTube отказывается обслуживать — пробуем следующий.
@@ -442,6 +532,7 @@ class YtDlp:
         max_bytes: int,
         audio_only: bool,
         progress: Callable[[float], None] | None,
+        section: tuple[str, str] | None = None,
     ) -> Path:
         args = [
             *self._base_args(proxy=route),
@@ -452,6 +543,8 @@ class YtDlp:
             "-o",
             str(dest / "%(id)s.%(ext)s"),
         ]
+        if section:
+            args += ["--download-sections", f"*{section[0]}-{section[1]}", "--force-keyframes-at-cuts"]
         if audio_only:
             args += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
         else:

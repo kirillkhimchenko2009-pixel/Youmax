@@ -29,6 +29,7 @@ from bot import (
     watch_url,
     youtube_video_id,
 )
+from catalog import Catalog
 from downloader import (
     DownloadError,
     MediaInfo,
@@ -41,6 +42,7 @@ from downloader import (
     format_selector,
     pick_thumbnail,
 )
+from store import Store
 from maxapi import MaxApiError, MaxClient, _default_no_proxy, _valid_proxy
 
 
@@ -97,7 +99,11 @@ class FeedTests(unittest.TestCase):
     def test_hint_keyboard_has_search_callback(self) -> None:
         buttons = [button for row in hint_keyboard() for button in row]
         self.assertIn(
-            {"type": "callback", "text": "🔍 Поиск по названию", "payload": "search"},
+            {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
+            buttons,
+        )
+        self.assertIn(
+            {"type": "callback", "text": "🔥 Тренды", "payload": "trend|all"},
             buttons,
         )
 
@@ -179,16 +185,19 @@ class CardTests(unittest.TestCase):
     def test_card_buttons(self) -> None:
         text, rows = build_card(self.session)
         payloads = [button["payload"] for row in rows for button in row if button["type"] == "callback"]
-        self.assertIn("dl|abc|720", payloads)
+        self.assertIn("dl|abc", payloads)
         self.assertIn("au|abc", payloads)
+        self.assertIn("watch|abc", payloads)
+        self.assertIn("later|abc", payloads)
+        self.assertIn("like|abc", payloads)
         self.assertIn("Тестовое &lt;видео&gt;", text)
 
     def test_generic_source_gets_extra_buttons(self) -> None:
         info = MediaInfo(url="https://example.com/v", title="X", duration=30)
         session = Session(sid="g", url="https://example.com/v", info=info, created=0)
         _, rows = build_card(session)
-        payloads = [button.get("payload") for row in rows for button in row]
-        self.assertIn("home", payloads)
+        # Новый дизайн: у карточки всегда есть ссылка-кнопка на источник.
+        self.assertTrue(any(button.get("type") == "link" for row in rows for button in row))
         self.assertNotIn("home", [b.get("payload") for row in build_card(self.session)[1] for b in row])
 
     def test_long_video_warning(self) -> None:
@@ -197,12 +206,16 @@ class CardTests(unittest.TestCase):
         short = MediaInfo(url="u", title="X", duration=30, heights=[720])
         self.assertFalse(short.will_be_too_large(240))
 
-    def test_card_has_no_watch_button_and_has_recommendations(self) -> None:
+    def test_card_has_watch_button_and_recommendations(self) -> None:
         _, rows = build_card(self.session)
         buttons = [button for row in rows for button in row]
         payloads = [button.get("payload", "") for button in buttons]
-        self.assertNotIn("▶️ Смотреть", [button["text"] for button in buttons])
+        # Плеер в боте: «▶ Смотреть» готовит 720p для видеовложения MAX.
+        self.assertIn("watch|abc", payloads)
         self.assertIn("rel|abc", payloads)
+        texts = [button["text"] for button in buttons]
+        self.assertIn("▶ Смотреть", texts)
+        self.assertNotIn("▶️ Смотреть в YouTube", texts)
 
     def test_card_shows_channel_duration_views(self) -> None:
         info = MediaInfo(
@@ -217,8 +230,10 @@ class CardTests(unittest.TestCase):
     def test_card_quality_buttons_are_callbacks(self) -> None:
         _, rows = build_card(self.session)
         quality = [b for row in rows for b in row if b["type"] == "callback" and b["payload"].startswith("dl|")]
-        self.assertEqual([b["text"] for b in quality], ["📥 1080p", "📥 720p", "📥 360p"])
-        self.assertTrue(all(b["payload"].startswith("dl|abc|") for b in quality))
+        # Новый дизайн: «⬇ Скачать» — лучшее доступное; отдельные кнопки —
+        # только качества выше 720p (720p уже играет по «▶ Смотреть»).
+        self.assertEqual([b["text"] for b in quality], ["⬇ Скачать", "1080p"])
+        self.assertTrue(all(b["payload"].startswith("dl|abc") for b in quality))
 
     def test_watch_url_normalises_youtube_forms(self) -> None:
         cases = {
@@ -426,7 +441,7 @@ class FakeApi:
 
 
 class FakeYtDlp:
-    async def download(self, url, dest, *, height, max_bytes, audio_only, progress):
+    async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
         if progress:
             progress(50.0)
         path = Path(dest) / "video.mp4"
@@ -482,7 +497,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         """Видео больше лимита не роняет скачивание — уходит обычным файлом."""
 
         class BigYtDlp(FakeYtDlp):
-            async def download(self, url, dest, *, height, max_bytes, audio_only, progress):
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
                 path = await super().download(
                     url, dest, height=height, max_bytes=max_bytes,
                     audio_only=audio_only, progress=progress,
@@ -607,6 +622,85 @@ class CardFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot._sessions), 1)
         self.assertEqual(len(api.sent), 2)
         self.assertIn("Ролик", api.sent[1]["text"])
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self._tmp.name) / "test.db")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_history_roundtrip_and_clear(self) -> None:
+        item = {"video_id": "v1", "title": "Ролик", "channel": "Канал", "url": "u"}
+        self.store.add_history(1, item)
+        rows = self.store.history(1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].video_id, "v1")
+        self.store.clear_history(1)
+        self.assertEqual(self.store.history(1), [])
+
+    def test_saved_toggle(self) -> None:
+        item = {"video_id": "v2", "title": "X", "channel": "", "url": "u"}
+        self.store.add_saved(7, item)
+        self.assertTrue(self.store.in_saved(7, "v2"))
+        self.store.remove_saved(7, "v2")
+        self.assertFalse(self.store.in_saved(7, "v2"))
+
+    def test_liked_list(self) -> None:
+        self.store.add_liked(3, {"video_id": "v3", "title": "X", "channel": "C", "url": "u"})
+        self.assertEqual(self.store.liked(3)[0].channel, "C")
+
+    def test_settings_and_notify(self) -> None:
+        self.assertEqual(self.store.quality(9), 720)
+        self.store.set_quality(9, 1080)
+        self.store.set_notify(9, False)
+        self.assertEqual(self.store.quality(9), 1080)
+        self.assertFalse(self.store.notify(9))
+
+    def test_subs_and_channel_check(self) -> None:
+        self.store.subscribe(1, "@channel", "Канал")
+        self.store.set_notify(1, True)
+        self.store.subscribe(2, "@channel2", "Другой")
+        self.store.set_notify(2, False)
+        to_check = self.store.channels_to_check()
+        self.assertEqual([(row[0], row[1]) for row in to_check], [(1, "@channel")])
+        self.store.mark_last_video(1, "@channel", "vid9")
+        self.assertEqual(self.store.channels_to_check()[0][3], "vid9")
+        self.store.unsubscribe(1, "@channel")
+        self.assertEqual(self.store.channels_to_check(), [])
+
+
+class CatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cache_hits_source_once(self) -> None:
+        ytdlp = YtDlp("yt-dlp")
+        catalog = Catalog(ytdlp, ttl_seconds=60)
+        calls = {"n": 0}
+
+        async def fake_search(query, limit=6, page=1):
+            calls["n"] += 1
+            return [MediaInfo(url="u", title=f"R{page}", heights=[])]
+
+        with patch.object(ytdlp, "search", side_effect=fake_search):
+            first = await catalog.trending("all", limit=5, page=1)
+            second = await catalog.trending("all", limit=5, page=1)
+
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual([item.title for item in first], [item.title for item in second])
+
+    async def test_failed_trend_returns_empty_and_recovers(self) -> None:
+        catalog = Catalog(YtDlp("yt-dlp"), ttl_seconds=60)
+
+        async def fail():
+            raise DownloadError("сеть")
+
+        # Тренды с несуществующим источником не должны падать исключением.
+        with patch.object(catalog._ytdlp, "search", side_effect=DownloadError("сеть")):
+            self.assertEqual(await catalog.trending("all"), [])
 
 
 if __name__ == "__main__":

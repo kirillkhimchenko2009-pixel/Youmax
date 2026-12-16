@@ -14,3 +14,5 @@ dump.txt
 probe.json
 media_server.log
 bot.log
+wl_cidr.txt
+wl_domains.txt

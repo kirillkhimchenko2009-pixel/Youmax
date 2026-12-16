@@ -64,6 +64,8 @@ COVER_CAPTION_LIMIT = 1024
 # Плашка прогресса: одно сообщение, не чаще раза в PROGRESS_INTERVAL секунд.
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
+# Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
+VERSION = "2.0-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1403,7 +1405,7 @@ async def run_webhook(settings: Settings) -> None:
         return web.json_response({"ok": True})
 
     async def health(_: web.Request) -> web.Response:
-        return web.json_response({"ok": True})
+        return web.json_response({"ok": True, "version": VERSION, "player": True})
 
     async def on_startup(_: web.Application) -> None:
         # Любая ошибка на старте (неверный токен, сеть, подписка) не должна

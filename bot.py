@@ -65,7 +65,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.0.1-youmax"
+VERSION = "2.1.0-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1500,8 +1500,15 @@ async def run_webhook(settings: Settings) -> None:
         lines = 0
         if cookies_path and Path(cookies_path).exists():
             lines = sum(1 for ln in Path(cookies_path).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#"))
+        try:
+            from importlib.metadata import version as package_version
+            ejs_version = package_version("yt-dlp-ejs")
+        except Exception:
+            ejs_version = None
         info: dict[str, object] = {
             "version": VERSION,
+            "yt_dlp_ejs": ejs_version,
+            "deno_path": shutil.which("deno"),
             "cookies_file": bool(cookies_path and Path(cookies_path).exists()),
             "cookies_lines": lines,
             "cookies_env_set": bool(_env("COOKIES_BASE64")),
@@ -1534,21 +1541,17 @@ async def run_webhook(settings: Settings) -> None:
                 info["yt_raw"] = f"diag fail: {exc2}"
         # Проба именно видео (как при «Смотреть»/«Скачать»), а не только поиска.
         try:
-            probe = await asyncio.wait_for(ytdlp.list_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), timeout=90)
-            info["yt_video"] = "ok" if probe else "empty"
-        except Exception as exc:  # noqa: BLE001
-            info["yt_video"] = f"fail: {type(exc).__name__}"
-            info["yt_video_err"] = str(getattr(exc, "user_message", exc))[:200]
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    ytdlp.binary, "--cookies", cookies_path or "none", "--no-warnings",
-                    "--print", "%(id)s", "--simulate", "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                )
-                _, err = await asyncio.wait_for(proc.communicate(), timeout=90)
-                info["yt_video_raw"] = err.decode("utf-8", "replace")[-400:]
-            except Exception as exc2:  # noqa: BLE001
-                info["yt_video_raw"] = f"diag fail: {exc2}"
+            proc = await asyncio.create_subprocess_exec(
+                ytdlp.binary, "--cookies", cookies_path or "none", "--no-warnings",
+                "--print", "%(title).60s", "--simulate", "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=120)
+            title = out.decode("utf-8", "replace").strip()
+            info["yt_video"] = "ok: " + title if title else "empty"
+            info["yt_video_raw"] = err.decode("utf-8", "replace")[-400:]
+        except Exception as exc2:  # noqa: BLE001
+            info["yt_video"] = f"fail: {exc2}"
         debug_yt._cached = {k: v for k, v in info.items() if k.startswith("yt_")}
         asyncio.get_event_loop().call_later(600, lambda: setattr(debug_yt, "_cached", None))
         return web.json_response(info)

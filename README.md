@@ -117,9 +117,11 @@ python bot.py --webhook
 
 Готовый сервис: [youmax.onrender.com](https://youmax.onrender.com) — адрес вебхука бота. Весь функционал живёт в самом боте MAX: тренды, поиск, плеер, скачивание.
 
-## Свой сервер с yt-dlp
+## YouTube: ошибки извлечения и скачивания
 
-YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». Кроме того, без прокси YouTube из РФ недоступен. Настройте `YTDLP_PROXY`, например `http://127.0.0.1:10809`, чтобы yt-dlp обращался к YouTube через прокси. Обновляйте `yt-dlp`: изменения на сайте могут ломать старые версии.
+Бот использует официальный [yt-dlp](https://github.com/yt-dlp/yt-dlp). По текущей документации yt-dlp для полноценного YouTube extraction нужны компонент [yt-dlp-ejs](https://github.com/yt-dlp/ejs) и JavaScript runtime. В сборке Render они ставятся автоматически (EJS через `yt-dlp[default]`, runtime Deno). Это позволяет yt-dlp выполнять меняющиеся JavaScript-проверки YouTube, но не отменяет блокировки IP дата-центров или требования аккаунта.
+
+YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». Если сессия требует подтверждения, экспортируйте cookies из вошедшего в YouTube браузера и передайте как `COOKIES_BASE64` (инструкция ниже). Если YouTube блокирует сам IP Render, cookies и другой open-source downloader не гарантируют восстановление; потребуется сеть/прокси, которую YouTube принимает. Обновляйте yt-dlp: изменения на сайте могут ломать старые версии.
 
 ### Cookies для хостинга (Render)
 

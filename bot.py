@@ -181,15 +181,20 @@ def _materialize_cookies(work_dir: Path) -> str | None:
     try:
         import base64
 
-        decoded = base64.b64decode("".join(raw.split()))
+        # Render добавляет пробелы/переносы, пользователи — кавычки; паддинг
+        # мог потеряться при обрезке. Всё это чиним перед декодированием.
+        cleaned = raw.strip().strip('"').strip("'")
+        cleaned = "".join(cleaned.split())
+        cleaned += "=" * (-len(cleaned) % 4)
+        decoded = base64.b64decode(cleaned, validate=True)
         if b"# Netscape HTTP Cookie File" not in decoded and b".youtube.com" not in decoded:
             log.warning("COOKIES_BASE64 не похож на cookies.txt — проверьте экспорт")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(decoded)
-        log.info("Cookies записаны: %s (%d байт)", target, len(decoded))
+        log.info("Cookies записаны: %s (%d байт, env %d симв.)", target, len(decoded), len(cleaned))
         return str(target)
     except Exception as exc:  # noqa: BLE001
-        log.error("Не удалось разобрать COOKIES_BASE64: %s", exc)
+        log.error("Не удалось разобрать COOKIES_BASE64 (env %d симв.): %s", len(raw or ""), exc)
         return None
 
 
@@ -1495,7 +1500,13 @@ async def run_webhook(settings: Settings) -> None:
         lines = 0
         if cookies_path and Path(cookies_path).exists():
             lines = sum(1 for ln in Path(cookies_path).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#"))
-        info: dict[str, object] = {"version": VERSION, "cookies_file": bool(cookies_path and Path(cookies_path).exists()), "cookies_lines": lines}
+        info: dict[str, object] = {
+            "version": VERSION,
+            "cookies_file": bool(cookies_path and Path(cookies_path).exists()),
+            "cookies_lines": lines,
+            "cookies_env_set": bool(_env("COOKIES_BASE64")),
+            "cookies_env_len": len(_env("COOKIES_BASE64") or ""),
+        }
         if request.query.get("check") != "1":
             return web.json_response(info)
         cached = getattr(debug_yt, "_cached", None)

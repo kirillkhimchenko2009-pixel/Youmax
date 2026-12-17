@@ -1510,6 +1510,17 @@ async def run_webhook(settings: Settings) -> None:
         except Exception as exc:  # noqa: BLE001
             info["yt_search"] = f"fail: {type(exc).__name__}"
             info["yt_error"] = str(getattr(exc, "user_message", exc))[:200]
+            # Сырой хвост stderr yt-dlp — без него не понять, что именно не так.
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    ytdlp.bin, "--cookies", cookies_path or "none", "--no-warnings",
+                    "--print", "%(id)s", "--simulate", "ytsearch1:rick astley",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=90)
+                info["yt_raw"] = err.decode("utf-8", "replace")[-500:]
+            except Exception as exc2:  # noqa: BLE001
+                info["yt_raw"] = f"diag fail: {exc2}"
         debug_yt._cached = {k: v for k, v in info.items() if k.startswith("yt_")}
         asyncio.get_event_loop().call_later(600, lambda: setattr(debug_yt, "_cached", None))
         return web.json_response(info)

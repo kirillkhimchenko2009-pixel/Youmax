@@ -1513,7 +1513,7 @@ async def run_webhook(settings: Settings) -> None:
             # Сырой хвост stderr yt-dlp — без него не понять, что именно не так.
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    ytdlp.bin, "--cookies", cookies_path or "none", "--no-warnings",
+                    ytdlp.binary, "--cookies", cookies_path or "none", "--no-warnings",
                     "--print", "%(id)s", "--simulate", "ytsearch1:rick astley",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 )

@@ -1484,6 +1484,36 @@ async def run_webhook(settings: Settings) -> None:
     async def health(_: web.Request) -> web.Response:
         return web.json_response({"ok": True, "version": VERSION, "player": True})
 
+    async def debug_yt(request: web.Request) -> web.Response:
+        """Диагностика: подхватились ли cookies и отвечает ли YouTube.
+
+        Показывает только факты (есть файл, сколько строк), но не сами cookies.
+        Результат поиска кэшируется на 10 минут, чтобы страницу нельзя было
+        использовать для нагрузки на YouTube.
+        """
+        cookies_path = getattr(bot._ytdlp, "cookies", None) if bot is not None else None
+        lines = 0
+        if cookies_path and Path(cookies_path).exists():
+            lines = sum(1 for ln in Path(cookies_path).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#"))
+        info: dict[str, object] = {"version": VERSION, "cookies_file": bool(cookies_path and Path(cookies_path).exists()), "cookies_lines": lines}
+        if request.query.get("check") != "1":
+            return web.json_response(info)
+        cached = getattr(debug_yt, "_cached", None)
+        if cached:
+            return web.json_response({**info, **cached})
+        ytdlp = bot._ytdlp if bot is not None else build_ytdlp(settings)
+        try:
+            items = await asyncio.wait_for(ytdlp.search("rick astley never gonna give you up", limit=1), timeout=90)
+            info["yt_search"] = "ok" if items else "empty"
+            if items:
+                info["sample"] = items[0].title[:60]
+        except Exception as exc:  # noqa: BLE001
+            info["yt_search"] = f"fail: {type(exc).__name__}"
+            info["yt_error"] = str(getattr(exc, "user_message", exc))[:200]
+        debug_yt._cached = {k: v for k, v in info.items() if k.startswith("yt_")}
+        asyncio.get_event_loop().call_later(600, lambda: setattr(debug_yt, "_cached", None))
+        return web.json_response(info)
+
     async def index(_: web.Request) -> web.Response:
         return web.Response(
             text="Youmax MAX Bot · "+VERSION,
@@ -1519,6 +1549,7 @@ async def run_webhook(settings: Settings) -> None:
     app = web.Application()
     app.router.add_post(settings.webhook_path, handle)
     app.router.add_get("/healthz", health)
+    app.router.add_get("/debug/yt", debug_yt)
     # Диагностическая страница вместо удалённого мини-аппа.
     app.router.add_get("/", index)
     app.on_startup.append(on_startup)

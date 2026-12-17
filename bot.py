@@ -156,7 +156,7 @@ class Settings:
                 for item in (_env("YTDLP_PROXY_POOL") or "").split(",")
                 if item.strip()
             ),
-            cookies=_env("COOKIES_FILE"),
+            cookies=_env("COOKIES_FILE") or _materialize_cookies(Path(_env("WORK_DIR", "tmp") or "tmp")),
             cookies_from_browser=_env("COOKIES_FROM_BROWSER"),
             api_proxy=_env("MAX_API_PROXY"),
             api_ca_bundle=_env("MAX_API_CA_BUNDLE"),
@@ -165,6 +165,32 @@ class Settings:
             # Render (и другие хостинги) передают порт в PORT.
             webhook_port=_env_int("PORT", _env_int("WEBHOOK_PORT", 8080)),
         )
+
+
+def _materialize_cookies(work_dir: Path) -> str | None:
+    """COOKIES_BASE64 → файл cookies.txt рядом с кодом.
+
+    На Render файл не загрузишь и браузера нет, поэтому cookies.txt
+    передаётся строкой base64 в секретной переменной COOKIES_BASE64.
+    Файл нужен yt-dlp раз в несколько секунд — создаётся один раз на старте.
+    """
+    raw = _env("COOKIES_BASE64")
+    if not raw:
+        return None
+    target = work_dir / "cookies.txt"
+    try:
+        import base64
+
+        decoded = base64.b64decode("".join(raw.split()))
+        if b"# Netscape HTTP Cookie File" not in decoded and b".youtube.com" not in decoded:
+            log.warning("COOKIES_BASE64 не похож на cookies.txt — проверьте экспорт")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(decoded)
+        log.info("Cookies записаны: %s (%d байт)", target, len(decoded))
+        return str(target)
+    except Exception as exc:  # noqa: BLE001
+        log.error("Не удалось разобрать COOKIES_BASE64: %s", exc)
+        return None
 
 
 # --- форматирование -------------------------------------------------------

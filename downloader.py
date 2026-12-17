@@ -621,9 +621,10 @@ class YtDlp:
             )
         if "sign in to confirm" in text or "not a bot" in text or "cookies" in text and "confirm" in text:
             return BlockedError(
-                "YouTube просит войти в аккаунт: «подтвердите, что вы не робот». "
-                "Нужны cookies авторизованного аккаунта — укажите COOKIES_FROM_BROWSER "
-                "(например, firefox) или COOKIES_FILE с cookies.txt.",
+                "YouTube просит войти в аккаунт. Лечение: экспортируйте cookies.txt "
+                "из своего браузера (расширение «Get cookies.txt LOCALLY» на открытой "
+                "странице youtube.com), закодируйте в base64 и добавьте на хостинге "
+                "переменную COOKIES_BASE64. Подробно — в README.",
                 output,
             )
         if "requested format is not available" in text:

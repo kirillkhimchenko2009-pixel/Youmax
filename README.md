@@ -119,7 +119,21 @@ python bot.py --webhook
 
 ## Свой сервер с yt-dlp
 
-YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». Кроме того, без прокси YouTube из РФ недоступен. Настройте `YTDLP_PROXY`, например `http://127.0.0.1:10809`, чтобы yt-dlp обращался к YouTube через прокси. При необходимости также укажите `COOKIES_FILE` с `cookies.txt` авторизованного аккаунта. Обновляйте `yt-dlp`: изменения на сайте могут ломать старые версии.
+YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». Кроме того, без прокси YouTube из РФ недоступен. Настройте `YTDLP_PROXY`, например `http://127.0.0.1:10809`, чтобы yt-dlp обращался к YouTube через прокси. Обновляйте `yt-dlp`: изменения на сайте могут ломать старые версии.
+
+### Cookies для хостинга (Render)
+
+Когда YouTube просит «подтвердите, что вы не робот», нужно передать cookies авторизованного аккаунта:
+
+1. В браузере войдите в youtube.com.
+2. Поставьте расширение **Get cookies.txt LOCALLY** (Chrome/Firefox) и на открытой странице youtube.com экспортируйте `cookies.txt`.
+3. Закодируйте файл в base64 — в PowerShell:
+   ```powershell
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\cookies.txt")) | Set-Clipboard
+   ```
+4. На Render добавьте переменную `COOKIES_BASE64` со этой строкой и перезапустите сервис — бот сам соберёт из неё `cookies.txt`.
+
+Локально на своём ПК проще указать `COOKIES_FROM_BROWSER=firefox` (или chrome/edge) — тогда ничего экспортировать не нужно. Cookies YouTube время от времени устаревают — если блокировка вернулась, обновите экспорт.
 
 ## Тесты
 

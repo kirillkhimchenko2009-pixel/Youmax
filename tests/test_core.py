@@ -168,7 +168,8 @@ class ErrorTests(unittest.TestCase):
 
     def test_bot_check_keeps_hint_about_cookies(self) -> None:
         error = self.ytdlp._error("ERROR: Sign in to confirm you're not a bot")
-        self.assertIn("COOKIES_FILE", error.user_message)
+        self.assertIn("cookies", error.user_message)
+        self.assertIn("COOKIES_BASE64", error.user_message)
 
 
 class CardTests(unittest.TestCase):

@@ -1779,6 +1779,91 @@ async def run_webhook(settings: Settings) -> None:
                             )
                     finally:
                         ytdlp._drop_cookie_copy(copy)
+                elif probe == "clients":
+                    # Перебираем player-клиенты YouTube с cookies и без них:
+                    # некоторые клиенты проходят с IP Render, другие получают
+                    # «Sign in to confirm you're not a bot».
+                    raw_base = ytdlp._base_args()
+
+                    def without_cookies(args: list[str]) -> list[str]:
+                        out: list[str] = []
+                        skip_next = False
+                        for item in args:
+                            if skip_next:
+                                skip_next = False
+                                continue
+                            if item in ("--cookies", "--cookies-from-browser"):
+                                skip_next = True
+                                continue
+                            out.append(item)
+                        return out
+
+                    copy = ytdlp._cookie_copy()
+                    try:
+                        no_cookies = without_cookies(raw_base)
+                        cookie_args = [
+                            arg.replace(str(ytdlp.cookies), str(copy))
+                            if copy and ytdlp.cookies else arg
+                            for arg in raw_base
+                        ]
+                        url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+                        variants: list[tuple[str, list[str]]] = [
+                            ("no_cookies_default", no_cookies),
+                            ("with_cookies_default", cookie_args),
+                            ("no_cookies_android_vr", [*no_cookies, "--extractor-args", "youtube:player_client=android_vr"]),
+                            ("no_cookies_ios", [*no_cookies, "--extractor-args", "youtube:player_client=ios"]),
+                            ("no_cookies_web_embedded", [*no_cookies, "--extractor-args", "youtube:player_client=web_embedded"]),
+                            ("no_cookies_tv", [*no_cookies, "--extractor-args", "youtube:player_client=tv"]),
+                            ("no_cookies_mweb", [*no_cookies, "--extractor-args", "youtube:player_client=mweb"]),
+                            ("no_cookies_web_safari", [*no_cookies, "--extractor-args", "youtube:player_client=web_safari"]),
+                            ("no_cookies_web", [*no_cookies, "--extractor-args", "youtube:player_client=web"]),
+                            ("with_cookies_web", [*cookie_args, "--extractor-args", "youtube:player_client=web"]),
+                            ("with_cookies_tv_downgraded", [*cookie_args, "--extractor-args", "youtube:player_client=tv_downgraded"]),
+                        ]
+
+                        semaphore = asyncio.Semaphore(2)
+
+                        async def run_variant(name: str, args: list[str]) -> dict[str, object]:
+                            async with semaphore:
+                                cmd = [*args, "--dump-single-json", "--skip-download", url]
+                                try:
+                                    proc = await asyncio.create_subprocess_exec(
+                                        *cmd,
+                                        stdout=asyncio.subprocess.PIPE,
+                                        stderr=asyncio.subprocess.PIPE,
+                                    )
+                                    out, err = await asyncio.wait_for(proc.communicate(), timeout=35)
+                                    if proc.returncode == 0:
+                                        try:
+                                            data = json.loads(out.decode("utf-8", "replace"))
+                                        except ValueError:
+                                            data = {}
+                                        formats = data.get("formats") or []
+                                        return {
+                                            "variant": name,
+                                            "ok": True,
+                                            "formats": len(formats),
+                                            "with_url": sum(1 for f in formats if f.get("url")),
+                                            "title": (data.get("title") or "")[:60],
+                                        }
+                                    text = err.decode("utf-8", "replace")
+                                    error = ""
+                                    for line in text.splitlines():
+                                        if "ERROR:" in line:
+                                            error = line.strip()[:240]
+                                    return {"variant": name, "ok": False, "error": error}
+                                except asyncio.TimeoutError:
+                                    return {"variant": name, "ok": False, "error": "timeout"}
+
+                        results = await asyncio.gather(*[
+                            run_variant(name, args) for name, args in variants
+                        ])
+                        result.update(
+                            ok=True,
+                            results=list(results),
+                        )
+                    finally:
+                        ytdlp._drop_cookie_copy(copy)
                 elif probe == "download":
                     work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
                     work.mkdir(parents=True, exist_ok=True)

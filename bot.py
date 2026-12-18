@@ -67,6 +67,14 @@ PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
 VERSION = "2.1.0-youmax"
+# Ключевые cookies авторизованной сессии YouTube (только имена, без значений).
+AUTH_COOKIE_NAMES = frozenset({
+    "SID", "SSID", "HSID", "APISID", "SAPISID", "LOGIN_INFO",
+    "__Secure-1PSID", "__Secure-3PSID",
+    "__Secure-1PAPISID", "__Secure-3PAPISID",
+    "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+    "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+})
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1500,8 +1508,35 @@ async def run_webhook(settings: Settings) -> None:
         ytdlp = bot._ytdlp if bot is not None else build_ytdlp(settings)
         cookies_path = getattr(ytdlp, "cookies", None)
         lines = 0
+        cookie_names: set[str] = set()
+        cookies_expired = 0
+        nearest_expiry: int | None = None
         if cookies_path and Path(cookies_path).exists():
-            lines = sum(1 for ln in Path(cookies_path).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#"))
+            now = time.time()
+            text = Path(cookies_path).read_text(encoding="utf-8", errors="replace")
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                # Netscape-экспорт помечает HttpOnly-cookies префиксом
+                # #HttpOnly_ — это настоящие cookies, а не комментарий.
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 7:
+                    continue
+                lines += 1
+                cookie_names.add(parts[5])
+                try:
+                    expires = int(parts[4])
+                except ValueError:
+                    expires = 0
+                if expires and expires < now:
+                    cookies_expired += 1
+                elif expires and (nearest_expiry is None or expires < nearest_expiry):
+                    nearest_expiry = expires
         try:
             from importlib.metadata import version as package_version
             ejs_version = package_version("yt-dlp-ejs")
@@ -1523,9 +1558,66 @@ async def run_webhook(settings: Settings) -> None:
             "ffmpeg_path": getattr(ytdlp, "ffmpeg", None),
             "cookies_file": bool(cookies_path and Path(cookies_path).exists()),
             "cookies_lines": lines,
+            "cookies_expired": cookies_expired,
+            "cookies_expiring_days": (
+                round((nearest_expiry - time.time()) / 86400, 1) if nearest_expiry else None
+            ),
+            "auth_cookies": sorted(cookie_names & AUTH_COOKIE_NAMES),
+            "cookie_names": sorted(cookie_names),
             "cookies_env_set": bool(_env("COOKIES_BASE64")),
             "cookies_env_len": len(_env("COOKIES_BASE64") or ""),
         }
+        probe = request.query.get("probe") or ""
+        if probe:
+            # Точечные пробы проблемных операций: ?probe=comments|shorts|download.
+            cache_map = getattr(debug_yt, "_probe_cache", None)
+            if cache_map is None:
+                cache_map = {}
+                debug_yt._probe_cache = cache_map
+            entry = cache_map.get(probe)
+            if entry and entry[0] > time.monotonic():
+                return web.json_response({**info, **entry[1]})
+            result: dict[str, object] = {"probe": probe}
+            try:
+                if probe == "comments":
+                    items = await asyncio.wait_for(
+                        ytdlp.comments("https://www.youtube.com/watch?v=dQw4w9WgXcQ", limit=3),
+                        timeout=150,
+                    )
+                    result.update(
+                        ok=bool(items), count=len(items),
+                        sample=items[0]["text"][:80] if items else "",
+                    )
+                elif probe == "shorts":
+                    items = await asyncio.wait_for(Catalog(ytdlp).shorts("", limit=3), timeout=90)
+                    result.update(
+                        ok=bool(items), count=len(items),
+                        titles=[item.title[:50] for item in items[:3]],
+                    )
+                elif probe == "download":
+                    work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
+                    work.mkdir(parents=True, exist_ok=True)
+                    try:
+                        path = await asyncio.wait_for(
+                            ytdlp.download(
+                                "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                                work, height=240, max_bytes=50 * 1024 * 1024, audio_only=False,
+                            ),
+                            timeout=150,
+                        )
+                        result.update(ok=True, size=path.stat().st_size, name=path.name)
+                    finally:
+                        shutil.rmtree(work, ignore_errors=True)
+                else:
+                    result.update(ok=False, error="unknown probe")
+            except Exception as exc:  # noqa: BLE001
+                result.update(
+                    ok=False,
+                    error=f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)}",
+                    raw=str(getattr(exc, "details", "") or "")[-800:],
+                )
+            cache_map[probe] = (time.monotonic() + 600, result)
+            return web.json_response({**info, **result})
         if request.query.get("check") != "1":
             return web.json_response(info)
         cached = getattr(debug_yt, "_cached", None)

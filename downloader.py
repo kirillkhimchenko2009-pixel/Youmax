@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -272,7 +274,43 @@ class YtDlp:
             ordered.insert(0, self._good_route)
         return ordered
 
-    def _base_args(self, *, no_playlist: bool = True, proxy: str | None = None) -> list[str]:
+    def _cookie_copy(self) -> Path | None:
+        """Отдельная копия cookies.txt для одного запуска yt-dlp.
+
+        yt-dlp с --cookies сохраняет cookie jar обратно в файл. Если несколько
+        процессов (поиск, карточка, скачивание, комментарии) делают это
+        одновременно, файл перезаписывается и может оказаться пустым или
+        неполным — YouTube начинает просить войти. Поэтому каждый запуск
+        получает свою временную копию, а исходный файл не меняется.
+        """
+        if not self.cookies:
+            return None
+        try:
+            payload = Path(self.cookies).read_bytes()
+        except OSError as exc:
+            log.warning("Не удалось прочитать cookies %s: %s", self.cookies, exc)
+            return None
+        fd, name = tempfile.mkstemp(prefix="youmax-cookies-", suffix=".txt")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+        except Exception:
+            Path(name).unlink(missing_ok=True)
+            raise
+        return Path(name)
+
+    @staticmethod
+    def _drop_cookie_copy(path: Path | None) -> None:
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _base_args(
+        self, *, no_playlist: bool = True, proxy: str | None = None,
+        cookies: str | None = None,
+    ) -> list[str]:
         """Общие аргументы CLI.
 
         no_playlist=False нужен для целей, где URL сам является плейлистом
@@ -297,8 +335,9 @@ class YtDlp:
             args += ["--proxy", proxy]
         if self.ffmpeg:
             args += ["--ffmpeg-location", self.ffmpeg]
-        if self.cookies:
-            args += ["--cookies", self.cookies]
+        cookie_file = cookies or self.cookies
+        if cookie_file:
+            args += ["--cookies", cookie_file]
         elif self.cookies_from_browser:
             # YouTube требует войти («Sign in to confirm you're not a bot»);
             # cookies авторизованного браузера снимают это требование.
@@ -315,13 +354,23 @@ class YtDlp:
         """
         last: DownloadError | None = None
         for route in self._routes():
-            args = [*self._base_args(no_playlist=no_playlist, proxy=route), *extra]
-            process = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await process.communicate()
+            cookie_copy = self._cookie_copy()
+            try:
+                args = [
+                    *self._base_args(
+                        no_playlist=no_playlist, proxy=route,
+                        cookies=str(cookie_copy) if cookie_copy else None,
+                    ),
+                    *extra,
+                ]
+                process = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await process.communicate()
+            finally:
+                self._drop_cookie_copy(cookie_copy)
             if process.returncode == 0:
                 if route != self._good_route:
                     log.info("Маршрут yt-dlp: %s", route or "прямое подключение")
@@ -560,31 +609,36 @@ class YtDlp:
         progress: Callable[[float], None] | None,
         section: tuple[str, str] | None = None,
     ) -> Path:
-        args = [
-            *self._base_args(proxy=route),
-            "--newline",
-            "--no-part",
-            "-f",
-            format_selector(height, audio_only),
-            "-o",
-            str(dest / "%(id)s.%(ext)s"),
-        ]
-        if section:
-            args += ["--download-sections", f"*{section[0]}-{section[1]}", "--force-keyframes-at-cuts"]
-        if audio_only:
-            args += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
-        else:
-            args += ["--merge-output-format", "mp4", "--remux-video", "mp4"]
-        args.append(url)
-
-        process = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        assert process.stdout is not None
-        tail: list[str] = []
+        cookie_copy = self._cookie_copy()
+        process = None
         try:
+            args = [
+                *self._base_args(
+                    proxy=route,
+                    cookies=str(cookie_copy) if cookie_copy else None,
+                ),
+                "--newline",
+                "--no-part",
+                "-f",
+                format_selector(height, audio_only),
+                "-o",
+                str(dest / "%(id)s.%(ext)s"),
+            ]
+            if section:
+                args += ["--download-sections", f"*{section[0]}-{section[1]}", "--force-keyframes-at-cuts"]
+            if audio_only:
+                args += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
+            else:
+                args += ["--merge-output-format", "mp4", "--remux-video", "mp4"]
+            args.append(url)
+
+            process = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            assert process.stdout is not None
+            tail: list[str] = []
             while True:
                 raw = await process.stdout.readline()
                 if not raw:
@@ -598,9 +652,12 @@ class YtDlp:
                     progress(float(match.group(1).replace(",", ".")))
             code = await process.wait()
         except asyncio.CancelledError:
-            process.kill()
-            await process.wait()
+            if process is not None:
+                process.kill()
+                await process.wait()
             raise
+        finally:
+            self._drop_cookie_copy(cookie_copy)
 
         if code != 0:
             raise self._error("\n".join(tail))

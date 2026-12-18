@@ -151,6 +151,40 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[args.index("--ffmpeg-location") + 1], "/usr/bin/ffmpeg")
         self.assertNotIn("--ffmpeg-location", YtDlp("yt-dlp", ffmpeg="")._base_args())
 
+    async def test_ytdlp_uses_isolated_cookie_copy_and_keeps_master(self) -> None:
+        import tempfile
+        from unittest.mock import AsyncMock
+
+        captured: dict = {}
+
+        class FakeProcess:
+            returncode = 0
+
+            async def communicate(self):
+                return b"{}", b""
+
+        async def fake_exec(*args, **kwargs):
+            captured["args"] = args
+            cookie_arg = args[args.index("--cookies") + 1]
+            captured["cookie_arg"] = cookie_arg
+            # Имитируем yt-dlp: он перезаписывает переданный cookie jar.
+            Path(cookie_arg).write_text("испорчено", encoding="utf-8")
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            master = Path(tmp) / "cookies.txt"
+            master.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
+            with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
+                out = await ytdlp._run("https://example.com", ["--dump-single-json"])
+
+            self.assertEqual(out, b"{}")
+            self.assertNotEqual(captured["cookie_arg"], str(master))
+            self.assertTrue(Path(captured["cookie_arg"]).name.startswith("youmax-cookies-"))
+            # Исходный файл не тронут, временная копия удалена после запуска.
+            self.assertEqual(master.read_text(encoding="utf-8"), "# Netscape HTTP Cookie File\n")
+            self.assertFalse(Path(captured["cookie_arg"]).exists())
+
 
 class FormatTests(unittest.TestCase):
     def test_selector_prefers_h264(self) -> None:

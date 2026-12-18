@@ -1509,6 +1509,9 @@ async def run_webhook(settings: Settings) -> None:
         cookies_path = getattr(ytdlp, "cookies", None)
         lines = 0
         cookie_names: set[str] = set()
+        cookie_domains: set[str] = set()
+        cookie_meta: list[dict[str, object]] = []
+        bad_cookie_lines = 0
         cookies_expired = 0
         nearest_expiry: int | None = None
         if cookies_path and Path(cookies_path).exists():
@@ -1526,17 +1529,24 @@ async def run_webhook(settings: Settings) -> None:
                     continue
                 parts = line.split("\t")
                 if len(parts) < 7:
+                    bad_cookie_lines += 1
                     continue
                 lines += 1
                 cookie_names.add(parts[5])
+                cookie_domains.add(parts[0])
                 try:
                     expires = int(parts[4])
                 except ValueError:
                     expires = 0
+                    bad_cookie_lines += 1
                 if expires and expires < now:
                     cookies_expired += 1
                 elif expires and (nearest_expiry is None or expires < nearest_expiry):
                     nearest_expiry = expires
+                cookie_meta.append({
+                    "domain": parts[0], "path": parts[2], "secure": parts[3],
+                    "expires": parts[4], "name": parts[5],
+                })
         try:
             from importlib.metadata import version as package_version
             ejs_version = package_version("yt-dlp-ejs")
@@ -1564,6 +1574,9 @@ async def run_webhook(settings: Settings) -> None:
             ),
             "auth_cookies": sorted(cookie_names & AUTH_COOKIE_NAMES),
             "cookie_names": sorted(cookie_names),
+            "cookie_domains": sorted(cookie_domains),
+            "bad_cookie_lines": bad_cookie_lines,
+            "cookie_meta": cookie_meta,
             "cookies_env_set": bool(_env("COOKIES_BASE64")),
             "cookies_env_len": len(_env("COOKIES_BASE64") or ""),
         }
@@ -1594,6 +1607,47 @@ async def run_webhook(settings: Settings) -> None:
                         ok=bool(items), count=len(items),
                         titles=[item.title[:50] for item in items[:3]],
                     )
+                elif probe == "auth":
+                    # Как сам yt-dlp видит cookies: загружает ли их и считает
+                    # ли сессию авторизованной (от этого зависит выбор клиента).
+                    from yt_dlp import YoutubeDL
+
+                    copy = ytdlp._cookie_copy()
+                    messages: list[str] = []
+
+                    class _Logger:
+                        def debug(self, msg: str) -> None:
+                            pass
+
+                        def info(self, msg: str) -> None:
+                            pass
+
+                        def warning(self, msg: str) -> None:
+                            messages.append(str(msg)[:300])
+
+                        def error(self, msg: str) -> None:
+                            messages.append(str(msg)[:300])
+
+                    try:
+                        with YoutubeDL({
+                            "cookiefile": str(copy) if copy else None,
+                            "quiet": True,
+                            "logger": _Logger(),
+                            "socket_timeout": 5,
+                        }) as ydl:
+                            ie = ydl.get_info_extractor("Youtube")
+                            yt_cookies = ie._youtube_cookies
+                            result.update(
+                                ok=bool(ie.is_authenticated),
+                                auth_ok=bool(ie.is_authenticated),
+                                yt_cookie_names=sorted({c.name for c in yt_cookies}),
+                                yt_cookie_domains=sorted({c.domain for c in yt_cookies}),
+                                jar_names=sorted({c.name for c in ydl.cookiejar}),
+                                jar_domains=sorted({c.domain for c in ydl.cookiejar}),
+                                messages=messages[:15],
+                            )
+                    finally:
+                        ytdlp._drop_cookie_copy(copy)
                 elif probe == "download":
                     work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
                     work.mkdir(parents=True, exist_ok=True)

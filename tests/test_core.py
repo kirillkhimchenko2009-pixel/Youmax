@@ -119,6 +119,38 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await ytdlp.search("   \n "), [])
         create_process.assert_not_called()
 
+    async def test_comments_request_enables_comments_and_valid_limits(self) -> None:
+        captured: dict = {}
+
+        async def fake_run(url, extra, **kwargs):
+            captured["url"] = url
+            captured["extra"] = extra
+            return json.dumps({
+                "comments": [
+                    {"author": "Автор", "text": "Привет", "like_count": 3},
+                ]
+            }).encode("utf-8")
+
+        ytdlp = YtDlp("yt-dlp")
+        with patch.object(ytdlp, "_run", side_effect=fake_run):
+            result = await ytdlp.comments("https://www.youtube.com/watch?v=x", limit=5)
+
+        args = captured["extra"]
+        self.assertIn("--write-comments", args)
+        self.assertNotIn("--no-write-comments", args)
+        extractor = args[args.index("--extractor-args") + 1]
+        # Первый параметр — общий лимит, второй — корневые комментарии.
+        # Раньше там стояло 0, поэтому комментариев не было вообще.
+        self.assertIn("max_comments=5,all,0", extractor)
+        self.assertIn("comment_sort=top", extractor)
+        self.assertEqual(result, [{"author": "Автор", "text": "Привет", "likes": "3"}])
+
+    def test_ffmpeg_location_is_passed_to_ytdlp(self) -> None:
+        ytdlp = YtDlp("yt-dlp", ffmpeg="/usr/bin/ffmpeg")
+        args = ytdlp._base_args()
+        self.assertEqual(args[args.index("--ffmpeg-location") + 1], "/usr/bin/ffmpeg")
+        self.assertNotIn("--ffmpeg-location", YtDlp("yt-dlp", ffmpeg="")._base_args())
+
 
 class FormatTests(unittest.TestCase):
     def test_selector_prefers_h264(self) -> None:
@@ -477,12 +509,12 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_job_keeps_progress(self) -> None:
         class ProgressYtDlp(FakeYtDlp):
-            async def download(self, url, dest, *, height, max_bytes, audio_only, progress):
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
                 if progress:
                     progress(10.0)
                 return await super().download(
                     url, dest, height=height, max_bytes=max_bytes,
-                    audio_only=audio_only, progress=progress,
+                    audio_only=audio_only, progress=progress, section=section,
                 )
 
         api = FakeApi()
@@ -702,6 +734,50 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         # Тренды с несуществующим источником не должны падать исключением.
         with patch.object(catalog._ytdlp, "search", side_effect=DownloadError("сеть")):
             self.assertEqual(await catalog.trending("all"), [])
+
+    def test_deno_bootstrap_uses_existing_local_binary(self) -> None:
+        import os
+        import tempfile
+        from deno_bootstrap import ensure_deno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / ".deno" / "bin"
+            bin_dir.mkdir(parents=True)
+            target = bin_dir / ("deno.exe" if os.name == "nt" else "deno")
+            target.write_text("", encoding="utf-8")
+            # Уже установленный бинарник возвращается без скачивания.
+            self.assertEqual(ensure_deno(root), target)
+
+    async def test_shorts_feed_uses_hashtag_and_falls_back_to_search(self) -> None:
+        ytdlp = YtDlp("yt-dlp")
+        catalog = Catalog(ytdlp, ttl_seconds=60)
+        calls: dict = {}
+
+        async def fake_list(url, limit=10, *, page=1, extra=None):
+            calls["url"] = url
+            calls["extra"] = extra
+            return [MediaInfo(url="https://youtu.be/s", title="Shorts", source="youtube")]
+
+        with patch.object(ytdlp, "list_url", side_effect=fake_list):
+            items = await catalog.shorts("", limit=5)
+
+        self.assertIn("/hashtag/shorts", calls["url"])
+        self.assertIsNone(calls["extra"])
+        self.assertEqual(items[0].title, "Shorts")
+
+        async def broken_list(*args, **kwargs):
+            raise DownloadError("нет ленты")
+
+        async def fallback_search(query, limit=6, page=1):
+            self.assertEqual(query, "#shorts")
+            return [MediaInfo(url="https://youtu.be/f", title="Fallback", source="youtube")]
+
+        catalog2 = Catalog(ytdlp, ttl_seconds=60)
+        with patch.object(ytdlp, "list_url", side_effect=broken_list), \
+                patch.object(ytdlp, "search", side_effect=fallback_search):
+            items = await catalog2.shorts("", limit=5)
+        self.assertEqual([item.title for item in items], ["Fallback"])
 
 
 if __name__ == "__main__":

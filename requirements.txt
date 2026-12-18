@@ -6,3 +6,6 @@ aiohttp>=3.9
 
 # Полная YouTube-поддержка: default включает yt-dlp-ejs (JS challenge solver).
 yt-dlp[default]>=2025.1.1
+
+# ffmpeg для склейки видео+аудио и MP3: на Render системного ffmpeg нет.
+imageio-ffmpeg>=0.5.1

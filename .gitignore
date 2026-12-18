@@ -7,6 +7,7 @@ tmp/
 cookies.txt
 tools/
 .venv/
+.deno/
 data/
 
 # временные проверочные файлы

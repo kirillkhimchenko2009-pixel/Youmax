@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,24 @@ _SOURCE_RE = {
     "youtube": re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I),
     "vk": re.compile(r"(?:^|\.)(?:vk\.com|vk\.ru|vkvideo\.ru|vkvideo\.com)$", re.I),
 }
+
+
+def find_ffmpeg() -> str | None:
+    """Путь к ffmpeg: системный или из пакета imageio-ffmpeg.
+
+    На хостинге (Render) системного ffmpeg обычно нет, а yt-dlp без него не
+    умеет склеивать видео+аудио и конвертировать в MP3. Пакет imageio-ffmpeg
+    привозит готовый бинарник вместе с pip-зависимостями.
+    """
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def human_size(num: int | float) -> str:
@@ -218,6 +237,7 @@ class YtDlp:
         cookies: str | None = None,
         cookies_from_browser: str | None = None,
         socket_timeout: int = 30,
+        ffmpeg: str | None = None,
     ) -> None:
         self.binary = binary
         self.proxy = proxy
@@ -226,6 +246,8 @@ class YtDlp:
         self.cookies = cookies
         self.cookies_from_browser = cookies_from_browser
         self.socket_timeout = socket_timeout
+        # Явный путь (в том числе пустая строка в тестах) или автоопределение.
+        self.ffmpeg = find_ffmpeg() if ffmpeg is None else ffmpeg
         # Функция video_id -> название: нужна, чтобы найти похожие, когда
         # YouTube не отдаёт микс. Ставит bot.py при создании клиента.
         self.search_fallback: Callable[[str], str | None] | None = None
@@ -273,6 +295,8 @@ class YtDlp:
             proxy = self.proxy
         if proxy:
             args += ["--proxy", proxy]
+        if self.ffmpeg:
+            args += ["--ffmpeg-location", self.ffmpeg]
         if self.cookies:
             args += ["--cookies", self.cookies]
         elif self.cookies_from_browser:
@@ -412,10 +436,12 @@ class YtDlp:
         Комментарии — тяжёлый запрос, поэтому ограничиваем выборку на стороне
         YouTube (--extractor-args) и не отдаём больше limit.
         """
+        # max_comments = (сколько всего, сколько корневых, сколько ответов,
+        # сколько ответов на ветку). Второй ноль раньше отключал корневые
+        # комментарии, а --no-write-comments отменял --write-comments.
         args = [
             "--dump-single-json", "--skip-download", "--write-comments",
-            "--no-write-comments",
-            "--extractor-args", f"youtube:max_comments={limit},0,1,none;comment_sort=top",
+            "--extractor-args", f"youtube:max_comments={limit},all,0;comment_sort=top",
             video_url,
         ]
         try:
@@ -629,6 +655,12 @@ class YtDlp:
             )
         if "requested format is not available" in text:
             return SourceUnavailable("Выбранное качество недоступно — попробуйте другое.", output)
+        if "ffmpeg" in text and ("not installed" in text or "not found" in text or "no such file" in text):
+            return SourceUnavailable(
+                "На сервере бота не найден ffmpeg — без него нельзя склеить видео со звуком. "
+                "Сообщите администратору: нужен пакет imageio-ffmpeg.",
+                output,
+            )
         if "private video" in text or "is private" in text:
             return SourceUnavailable(
                 "Видео приватное: его видит только автор и приглашённые. "

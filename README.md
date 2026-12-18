@@ -110,7 +110,7 @@ python bot.py --webhook
 
 | Настройка | Значение |
 | --- | --- |
-| Build Command | `pip install -r requirements.txt` |
+| Build Command | `pip install -r requirements.txt && python deno_bootstrap.py` |
 | Start Command | `bash start.sh` |
 | Health Check Path | `/healthz` |
 | Переменные | `MAX_BOT_TOKEN` (секрет), остальное — из `render.yaml` |
@@ -119,7 +119,7 @@ python bot.py --webhook
 
 ## YouTube: ошибки извлечения и скачивания
 
-Бот использует официальный [yt-dlp](https://github.com/yt-dlp/yt-dlp). По текущей документации yt-dlp для полноценного YouTube extraction нужны компонент [yt-dlp-ejs](https://github.com/yt-dlp/ejs) и JavaScript runtime. В сборке Render они ставятся автоматически (EJS через `yt-dlp[default]`, runtime Deno). Это позволяет yt-dlp выполнять меняющиеся JavaScript-проверки YouTube, но не отменяет блокировки IP дата-центров или требования аккаунта.
+Бот использует официальный [yt-dlp](https://github.com/yt-dlp/yt-dlp). По текущей документации yt-dlp для полноценного YouTube extraction нужны компонент [yt-dlp-ejs](https://github.com/yt-dlp/ejs) и JavaScript runtime. В сборке Render они ставятся автоматически (EJS через `yt-dlp[default]`, runtime Deno — `deno_bootstrap.py` ставит его в `.deno`, а `start.sh` добавляет в PATH и при необходимости доустанавливает при старте). Для склейки видео+аудио и MP3 в `requirements.txt` добавлен `imageio-ffmpeg`, поэтому системный ffmpeg на хостинге не требуется. Это позволяет yt-dlp выполнять меняющиеся JavaScript-проверки YouTube, но не отменяет блокировки IP дата-центров или требования аккаунта.
 
 YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». Если сессия требует подтверждения, экспортируйте cookies из вошедшего в YouTube браузера и передайте как `COOKIES_BASE64` (инструкция ниже). Если YouTube блокирует сам IP Render, cookies и другой open-source downloader не гарантируют восстановление; потребуется сеть/прокси, которую YouTube принимает. Обновляйте yt-dlp: изменения на сайте могут ломать старые версии.
 
@@ -157,5 +157,5 @@ python -m unittest discover -s tests -v
 | `store.py` | SQLite: история, «позже», ❤, подписки, настройки пользователя |
 | `maxapi.py` | клиент MAX Bot API: сообщения, правки, callback-ответы, загрузка файлов |
 | `downloader.py` | yt-dlp: метаданные, списки, комментарии, скачивание с контролем размера |
-| `start.sh` / `render.yaml` | команда запуска и описание сервиса для Render |
+| `start.sh` / `render.yaml` / `deno_bootstrap.py` | команда запуска, описание сервиса и установка Deno для Render |
 | `tests/test_core.py` | тесты без сети |

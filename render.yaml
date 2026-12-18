@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     # Код лежит в корне репозитория: Root Directory в Render оставить пустым.
-    buildCommand: pip install -r requirements.txt && curl -fsSL https://deno.land/install.sh | DENO_INSTALL="$HOME/.deno" sh
+    buildCommand: pip install -r requirements.txt && python deno_bootstrap.py
     startCommand: bash start.sh
     healthCheckPath: /healthz
     autoDeploy: true

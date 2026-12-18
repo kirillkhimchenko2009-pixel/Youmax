@@ -116,15 +116,28 @@ class Catalog:
             return []
 
     async def shorts(self, channel: str, limit: int = 10, page: int = 1) -> list[MediaInfo]:
-        """Shorts канала или общий поток вертикальных роликов."""
-        if channel:
-            base = f"https://www.youtube.com/{channel if channel.startswith('@') else 'channel/' + channel}/shorts"
-        else:
-            base = "https://www.youtube.com/feed/shorts"
-        extra = ["--extractor-args", "youtubetab:tab=shorts"]
+        """Shorts канала или общий поток коротких роликов.
 
-        def fetch() -> Awaitable[list[MediaInfo]]:
-            return self._ytdlp.list_url(base, limit, page=page, extra=extra)
+        /feed/shorts yt-dlp не поддерживает (YouTube отвечает 400), поэтому
+        общую ленту берём со страницы #shorts, а если она пуста — ищем по
+        хештегу. Для канала работает его вкладка /shorts.
+        """
+        if channel:
+            name = channel if channel.startswith("@") else "channel/" + channel
+            base = f"https://www.youtube.com/{name}/shorts"
+        else:
+            base = "https://www.youtube.com/hashtag/shorts"
+
+        async def fetch() -> list[MediaInfo]:
+            try:
+                items = await self._ytdlp.list_url(base, limit, page=page)
+            except DownloadError:
+                if channel:
+                    raise
+                items = []
+            if not items and not channel:
+                return await self._ytdlp.search("#shorts", limit=limit, page=page)
+            return items
 
         try:
             return await self._cached(f"shorts|{channel}|{limit}|{page}", fetch)

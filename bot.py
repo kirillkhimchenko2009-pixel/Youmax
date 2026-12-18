@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import contextlib
 import html
+import json
 import logging
 import os
 import re
@@ -1496,7 +1497,8 @@ async def run_webhook(settings: Settings) -> None:
         Результат поиска кэшируется на 10 минут, чтобы страницу нельзя было
         использовать для нагрузки на YouTube.
         """
-        cookies_path = getattr(bot._ytdlp, "cookies", None) if bot is not None else None
+        ytdlp = bot._ytdlp if bot is not None else build_ytdlp(settings)
+        cookies_path = getattr(ytdlp, "cookies", None)
         lines = 0
         if cookies_path and Path(cookies_path).exists():
             lines = sum(1 for ln in Path(cookies_path).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#"))
@@ -1505,10 +1507,20 @@ async def run_webhook(settings: Settings) -> None:
             ejs_version = package_version("yt-dlp-ejs")
         except Exception:
             ejs_version = None
+        deno_path = shutil.which("deno")
+        if not deno_path:
+            for candidate in (
+                Path(__file__).with_name(".deno") / "bin" / "deno",
+                Path.home() / ".deno" / "bin" / "deno",
+            ):
+                if candidate.is_file():
+                    deno_path = str(candidate)
+                    break
         info: dict[str, object] = {
             "version": VERSION,
             "yt_dlp_ejs": ejs_version,
-            "deno_path": shutil.which("deno"),
+            "deno_path": deno_path,
+            "ffmpeg_path": getattr(ytdlp, "ffmpeg", None),
             "cookies_file": bool(cookies_path and Path(cookies_path).exists()),
             "cookies_lines": lines,
             "cookies_env_set": bool(_env("COOKIES_BASE64")),
@@ -1519,7 +1531,6 @@ async def run_webhook(settings: Settings) -> None:
         cached = getattr(debug_yt, "_cached", None)
         if cached:
             return web.json_response({**info, **cached})
-        ytdlp = bot._ytdlp if bot is not None else build_ytdlp(settings)
         try:
             items = await asyncio.wait_for(ytdlp.search("rick astley never gonna give you up", limit=1), timeout=90)
             info["yt_search"] = "ok" if items else "empty"
@@ -1529,30 +1540,42 @@ async def run_webhook(settings: Settings) -> None:
             info["yt_search"] = f"fail: {type(exc).__name__}"
             info["yt_error"] = str(getattr(exc, "user_message", exc))[:200]
             # Сырой хвост stderr yt-dlp — без него не понять, что именно не так.
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    ytdlp.binary, "--cookies", cookies_path or "none", "--no-warnings",
-                    "--print", "%(id)s", "--simulate", "ytsearch1:rick astley",
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                )
-                _, err = await asyncio.wait_for(proc.communicate(), timeout=90)
-                info["yt_raw"] = err.decode("utf-8", "replace")[-500:]
-            except Exception as exc2:  # noqa: BLE001
-                info["yt_raw"] = f"diag fail: {exc2}"
+            info["yt_raw"] = str(getattr(exc, "details", "") or "")[-500:]
         # Проба именно видео (как при «Смотреть»/«Скачать»), а не только поиска.
+        # Идём через ytdlp._run: он учитывает cookies, прокси и ffmpeg.
         try:
-            proc = await asyncio.create_subprocess_exec(
-                ytdlp.binary, "--cookies", cookies_path or "none", "--no-warnings",
-                "--print", "%(title).60s", "--simulate", "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            out = await asyncio.wait_for(
+                ytdlp._run(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    ["--dump-single-json", "--skip-download",
+                     "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+                ),
+                timeout=120,
             )
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=120)
-            title = out.decode("utf-8", "replace").strip()
-            info["yt_video"] = "ok: " + title if title else "empty"
-            info["yt_video_raw"] = err.decode("utf-8", "replace")[-400:]
+            data = json.loads(out.decode("utf-8", "replace")) if out else {}
+            formats = data.get("formats") or []
+            with_url = [f for f in formats if f.get("url")]
+            video = [f for f in with_url if f.get("vcodec") not in (None, "none")]
+            audio = [f for f in with_url if f.get("acodec") not in (None, "none")]
+            info["yt_video"] = "ok" if with_url else "no_downloadable_formats"
+            info["format_count"] = len(formats)
+            info["format_url_count"] = len(with_url)
+            info["video_format_count"] = len(video)
+            info["audio_format_count"] = len(audio)
+            info["video_heights"] = sorted(
+                {f.get("height") for f in video if isinstance(f.get("height"), int)},
+                reverse=True,
+            )[:8]
+            info["yt_video_raw"] = ""
         except Exception as exc2:  # noqa: BLE001
-            info["yt_video"] = f"fail: {exc2}"
-        debug_yt._cached = {k: v for k, v in info.items() if k.startswith("yt_")}
+            info["yt_video"] = f"fail: {type(exc2).__name__}: {exc2}"
+            info["yt_video_raw"] = str(getattr(exc2, "details", "") or "")[-500:]
+        cache_keys = (
+            "yt_search", "sample", "yt_error", "yt_raw", "yt_video", "yt_video_raw",
+            "format_count", "format_url_count", "video_format_count",
+            "audio_format_count", "video_heights",
+        )
+        debug_yt._cached = {k: info[k] for k in cache_keys if k in info}
         asyncio.get_event_loop().call_later(600, lambda: setattr(debug_yt, "_cached", None))
         return web.json_response(info)
 

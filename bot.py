@@ -1700,6 +1700,85 @@ async def run_webhook(settings: Settings) -> None:
                         )
                     finally:
                         ytdlp._drop_cookie_copy(copy)
+                elif probe == "jar":
+                    # Что происходит с cookie-jar после первого запроса к YouTube:
+                    # какие cookies добавляются/исчезают и остаётся ли сессия
+                    # авторизованной. Значения cookies не показываем.
+                    import urllib.request
+
+                    from yt_dlp import YoutubeDL
+
+                    copy = ytdlp._cookie_copy()
+                    messages: list[str] = []
+
+                    class _Logger2:
+                        def debug(self, msg: str) -> None:
+                            pass
+
+                        def info(self, msg: str) -> None:
+                            pass
+
+                        def warning(self, msg: str) -> None:
+                            messages.append(str(msg)[:300])
+
+                        def error(self, msg: str) -> None:
+                            messages.append(str(msg)[:300])
+
+                    try:
+                        with YoutubeDL({
+                            "cookiefile": str(copy) if copy else None,
+                            "quiet": True,
+                            "logger": _Logger2(),
+                            "socket_timeout": 15,
+                        }) as ydl:
+                            ie = ydl.get_info_extractor("Youtube")
+
+                            def names_for_youtube() -> list[str]:
+                                return sorted({
+                                    c.name for c in ydl.cookiejar.get_cookies_for_url(
+                                        "https://www.youtube.com"
+                                    )
+                                })
+
+                            before = names_for_youtube()
+                            auth_before = bool(ie._has_auth_cookies)
+                            set_cookies: list[str] = []
+                            try:
+                                req = urllib.request.Request(
+                                    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                                    headers={"User-Agent": (
+                                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                        "Chrome/131.0.0.0 Safari/537.36"
+                                    )},
+                                )
+                                resp = ydl.urlopen(req)
+                                for header in resp.headers.get_all("Set-Cookie") or []:
+                                    name = header.split("=", 1)[0].strip()[:60]
+                                    attrs = []
+                                    for part in header.split(";"):
+                                        low = part.strip().lower()
+                                        if low.startswith(("domain=", "path=", "max-age=", "expires=")):
+                                            attrs.append(low[:90])
+                                    set_cookies.append(f"{name} [{'; '.join(attrs[:4])}]")
+                                resp.read(2048)
+                                resp.close()
+                            except Exception as exc:  # noqa: BLE001
+                                messages.append(f"request error: {type(exc).__name__}: {exc}")
+                            after = names_for_youtube()
+                            result.update(
+                                ok=True,
+                                auth_before=auth_before,
+                                auth_after=bool(ie._has_auth_cookies),
+                                before=before,
+                                after=after,
+                                removed=sorted(set(before) - set(after)),
+                                added=sorted(set(after) - set(before)),
+                                set_cookie_names=set_cookies[:30],
+                                messages=messages[:20],
+                            )
+                    finally:
+                        ytdlp._drop_cookie_copy(copy)
                 elif probe == "download":
                     work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
                     work.mkdir(parents=True, exist_ok=True)

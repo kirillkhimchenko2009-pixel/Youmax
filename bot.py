@@ -1651,6 +1651,55 @@ async def run_webhook(settings: Settings) -> None:
                             )
                     finally:
                         ytdlp._drop_cookie_copy(copy)
+                elif probe == "cliauth":
+                    # Проверяем именно CLI-процесс yt-dlp: какую версию он
+                    # запускает, видит ли cookies и какие player-клиенты выбирает.
+                    copy = ytdlp._cookie_copy()
+                    try:
+                        ver_proc = await asyncio.create_subprocess_exec(
+                            ytdlp.binary, "--version",
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                        )
+                        ver_out, ver_err = await asyncio.wait_for(ver_proc.communicate(), timeout=20)
+                        base = [
+                            arg for arg in ytdlp._base_args(
+                                cookies=str(copy) if copy else None,
+                            )
+                            if arg != "--no-warnings"
+                        ]
+                        cmd = [
+                            *base, "--verbose", "--skip-download", "--simulate",
+                            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                        ]
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd,
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                        )
+                        out, err = await asyncio.wait_for(proc.communicate(), timeout=100)
+                        text = (out + b"\n" + err).decode("utf-8", "replace")
+                        kept: list[str] = []
+                        for line in text.splitlines():
+                            low = line.lower()
+                            if "set-cookie" in low or "cookie:" in low:
+                                continue
+                            if any(
+                                key in low
+                                for key in (
+                                    "downloading ", "player_client", "sign in",
+                                    "error", "warning", "cookie", "js runtime",
+                                )
+                            ):
+                                kept.append(line[:220])
+                        result.update(
+                            ok=proc.returncode == 0,
+                            binary=ytdlp.binary,
+                            which=shutil.which(ytdlp.binary),
+                            cli_version=(ver_out or ver_err).decode("utf-8", "replace").strip(),
+                            copy_exists=bool(copy and Path(copy).exists()),
+                            lines=kept[:50],
+                        )
+                    finally:
+                        ytdlp._drop_cookie_copy(copy)
                 elif probe == "download":
                     work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
                     work.mkdir(parents=True, exist_ok=True)

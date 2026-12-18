@@ -1637,12 +1637,15 @@ async def run_webhook(settings: Settings) -> None:
                         }) as ydl:
                             ie = ydl.get_info_extractor("Youtube")
                             yt_cookies = ie._youtube_cookies
+                            jar_cookies = ydl.cookiejar.get_cookies_for_url(
+                                "https://www.youtube.com"
+                            )
                             result.update(
                                 ok=bool(ie.is_authenticated),
                                 auth_ok=bool(ie.is_authenticated),
-                                yt_cookie_names=sorted({c.name for c in yt_cookies}),
-                                yt_cookie_domains=sorted({c.domain for c in yt_cookies}),
-                                jar_names=sorted({c.name for c in ydl.cookiejar}),
+                                yt_cookie_names=sorted(yt_cookies.keys()),
+                                yt_cookie_domains=sorted({c.domain for c in jar_cookies}),
+                                jar_names=sorted({c.name for c in ydl.cookiejar.get_cookies_for_url("https://www.youtube.com")}),
                                 jar_domains=sorted({c.domain for c in ydl.cookiejar}),
                                 messages=messages[:15],
                             )

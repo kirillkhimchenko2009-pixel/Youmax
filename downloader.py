@@ -26,6 +26,80 @@ PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".ogg", ".wav"}
 MAX_VIDEO_MB = 240
 
+# Cookies, по которым YouTube/yt-dlp понимают, что сессия авторизована.
+YOUTUBE_AUTH_COOKIES = frozenset({
+    "SID", "SSID", "HSID", "APISID", "SAPISID", "LOGIN_INFO",
+    "__Secure-1PSID", "__Secure-3PSID",
+    "__Secure-1PAPISID", "__Secure-3PAPISID",
+    "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+    "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+})
+
+
+def augment_youtube_cookies(payload: bytes) -> bytes:
+    """Добавляет YouTube-копии auth-cookies, выгруженных только для google.com.
+
+    Браузерные экспорты нередко содержат SID/SAPISID/… только на домене
+    .google.com, а на .youtube.com — лишь LOGIN_INFO и *PSIDTS. Браузер при
+    этом работает, но yt-dlp проверяет SAPISID именно среди cookies
+    youtube.com и без него считает сессию анонимной, выбирает клиенты
+    tv_samsung/visionos и получает «Sign in to confirm you're not a bot».
+    Поэтому для копии cookie-файла дублируем недостающие auth-cookies
+    google.com на .youtube.com.
+    """
+    text = payload.decode("utf-8", "replace")
+    has_bom = text.startswith("\ufeff")
+    if has_bom:
+        text = text[1:]
+
+    def is_domain(domain: str, base: str) -> bool:
+        value = domain.lower().lstrip(".")
+        return value == base or value.endswith("." + base)
+
+    entries: list[tuple[str, list[str], str]] = []
+    youtube_names: set[str] = set()
+    google_auth: dict[str, tuple[str, list[str], str]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r")
+        if not line.strip():
+            entries.append(("", [], line))
+            continue
+        if line.startswith("#HttpOnly_"):
+            prefix, body = "#HttpOnly_", line[len("#HttpOnly_"):]
+        elif line.startswith("#"):
+            entries.append(("", [], line))
+            continue
+        else:
+            prefix, body = "", line
+        parts = body.split("\t")
+        if len(parts) < 7:
+            entries.append((prefix, parts, line))
+            continue
+        entries.append((prefix, parts, line))
+        domain, name = parts[0], parts[5]
+        if is_domain(domain, "youtube.com"):
+            youtube_names.add(name)
+        elif is_domain(domain, "google.com") and name in YOUTUBE_AUTH_COOKIES:
+            google_auth.setdefault(name, (prefix, parts, line))
+
+    additions: list[str] = []
+    for name, (prefix, parts, _line) in google_auth.items():
+        if name in youtube_names:
+            continue
+        new_parts = [".youtube.com", "TRUE", parts[2] or "/", parts[3] or "TRUE", *parts[4:]]
+        additions.append(prefix + "\t".join(new_parts))
+    if not additions:
+        return payload
+
+    lines = [line for _prefix, _parts, line in entries]
+    if lines and lines[-1] == "":
+        lines.pop()
+    lines.extend(additions)
+    result = "\n".join(lines) + "\n"
+    if has_bom:
+        result = "\ufeff" + result
+    return result.encode("utf-8")
+
 _SOURCE_RE = {
     "youtube": re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I),
     "vk": re.compile(r"(?:^|\.)(?:vk\.com|vk\.ru|vkvideo\.ru|vkvideo\.com)$", re.I),
@@ -290,6 +364,7 @@ class YtDlp:
         except OSError as exc:
             log.warning("Не удалось прочитать cookies %s: %s", self.cookies, exc)
             return None
+        payload = augment_youtube_cookies(payload)
         fd, name = tempfile.mkstemp(prefix="youmax-cookies-", suffix=".txt")
         try:
             with os.fdopen(fd, "wb") as handle:

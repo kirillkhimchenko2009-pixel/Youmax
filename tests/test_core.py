@@ -37,6 +37,7 @@ from downloader import (
     TooLarge,
     YtDlp,
     _flat_entries,
+    augment_youtube_cookies,
     detect_source,
     extract_link,
     format_selector,
@@ -184,6 +185,58 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             # Исходный файл не тронут, временная копия удалена после запуска.
             self.assertEqual(master.read_text(encoding="utf-8"), "# Netscape HTTP Cookie File\n")
             self.assertFalse(Path(captured["cookie_arg"]).exists())
+
+    def test_augment_youtube_cookies_duplicates_google_auth_to_youtube(self) -> None:
+        payload = "\n".join([
+            "# Netscape HTTP Cookie File",
+            "#HttpOnly_.google.com\tTRUE\t/\tTRUE\t2000000000\tSAPISID\tsecret-sap",
+            ".google.com\tTRUE\t/\tFALSE\t2000000000\tSID\tsecret-sid",
+            ".google.com\tTRUE\t/\tFALSE\t2000000000\tNID\tnot-auth",
+            ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tLOGIN_INFO\tlogin",
+            ".youtube.com\tTRUE\t/\tTRUE\t2000000000\t__Secure-1PSIDTS\tpsidts",
+            "#HttpOnly_.google.com\tTRUE\t/\tTRUE\t2000000000\t__Secure-1PSIDTS\tpsidts-dup",
+        ]).encode("utf-8")
+        out = augment_youtube_cookies(payload).decode("utf-8")
+        lines = out.splitlines()
+        self.assertIn(
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2000000000\tSAPISID\tsecret-sap",
+            lines,
+        )
+        self.assertIn(".youtube.com\tTRUE\t/\tFALSE\t2000000000\tSID\tsecret-sid", lines)
+        # Не-auth google-cookie и уже существующая youtube-копия не дублируются.
+        self.assertNotIn(".youtube.com\tTRUE\t/\tFALSE\t2000000000\tNID\tnot-auth", lines)
+        self.assertEqual(sum(1 for line in lines if "\t__Secure-1PSIDTS\t" in line and "youtube.com" in line), 1)
+        self.assertEqual(sum(1 for line in lines if "\tSAPISID\t" in line and "youtube.com" in line), 1)
+
+    async def test_cookie_copy_contains_augmented_youtube_auth_cookies(self) -> None:
+        import tempfile
+        from unittest.mock import AsyncMock
+
+        seen: dict = {}
+
+        class FakeProcess:
+            returncode = 0
+
+            async def communicate(self):
+                return b"{}", b""
+
+        async def fake_exec(*args, **kwargs):
+            cookie_arg = args[args.index("--cookies") + 1]
+            seen["cookies"] = Path(cookie_arg).read_text(encoding="utf-8")
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            master = Path(tmp) / "cookies.txt"
+            master.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".google.com\tTRUE\t/\tFALSE\t2000000000\tSAPISID\tsecret-sap\n",
+                encoding="utf-8",
+            )
+            ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
+            with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
+                await ytdlp._run("https://example.com", ["--dump-single-json"])
+
+        self.assertIn(".youtube.com\tTRUE\t/\tFALSE\t2000000000\tSAPISID\tsecret-sap", seen["cookies"])
 
 
 class FormatTests(unittest.TestCase):

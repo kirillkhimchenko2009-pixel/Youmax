@@ -144,7 +144,14 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         # Раньше там стояло 0, поэтому комментариев не было вообще.
         self.assertIn("max_comments=5,all,0", extractor)
         self.assertIn("comment_sort=top", extractor)
+        self.assertIn("player_skip=webpage", extractor)
         self.assertEqual(result, [{"author": "Автор", "text": "Привет", "likes": "3"}])
+
+    def test_base_args_skip_webpage_for_render_ip(self) -> None:
+        args = YtDlp("yt-dlp", ffmpeg="")._base_args()
+        # Обход 429 на HTML-странице watch: остаёмся на API-запросах.
+        extractor = args[args.index("--extractor-args") + 1]
+        self.assertIn("player_skip=webpage", extractor)
 
     def test_ffmpeg_location_is_passed_to_ytdlp(self) -> None:
         ytdlp = YtDlp("yt-dlp", ffmpeg="/usr/bin/ffmpeg")

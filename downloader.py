@@ -329,6 +329,12 @@ class YtDlp:
             str(self.socket_timeout),
             "--retries",
             "3",
+            # На Render IP YouTube отвечает 429 на HTML-страницу watch,
+            # после чего cookies считаются невалидными и включается
+            # «Sign in to confirm you're not a bot». API-запросы (initial
+            # data + player) при этом работают, поэтому не тянем webpage.
+            "--extractor-args",
+            "youtube:player_skip=webpage",
         ]
         if no_playlist:
             args.append("--no-playlist")
@@ -493,7 +499,7 @@ class YtDlp:
         # комментарии, а --no-write-comments отменял --write-comments.
         args = [
             "--dump-single-json", "--skip-download", "--write-comments",
-            "--extractor-args", f"youtube:max_comments={limit},all,0;comment_sort=top",
+            "--extractor-args", f"youtube:max_comments={limit},all,0;comment_sort=top;player_skip=webpage",
             video_url,
         ]
         try:

@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
+import cookie_bundle
 from downloader import (
     DownloadError,
     MediaInfo,
@@ -176,17 +178,45 @@ class Settings:
         )
 
 
-def _materialize_cookies(work_dir: Path) -> str | None:
-    """COOKIES_BASE64 → файл cookies.txt рядом с кодом.
+# Откуда взяты текущие cookies — для диагностики /debug/yt.
+_COOKIES_SOURCE: str | None = None
+COOKIES_BUNDLE = Path(__file__).with_name("cookies.enc")
 
-    На Render файл не загрузишь и браузера нет, поэтому cookies.txt
-    передаётся строкой base64 в секретной переменной COOKIES_BASE64.
-    Файл нужен yt-dlp раз в несколько секунд — создаётся один раз на старте.
+
+def _materialize_cookies(work_dir: Path) -> str | None:
+    """Cookies → файл cookies.txt в рабочей папке.
+
+    Приоритет у защищённой сборки cookies.enc: она зашифрована ключом из
+    MAX_BOT_TOKEN и содержит свежий экспорт для .youtube.com. Если сборки нет
+    или расшифровать её нечем, используем прежнюю переменную COOKIES_BASE64.
     """
+    global _COOKIES_SOURCE
+    _COOKIES_SOURCE = None
+    target = work_dir / "cookies.txt"
+    token = _env("MAX_BOT_TOKEN")
+    if COOKIES_BUNDLE.is_file() and token:
+        try:
+            decoded = cookie_bundle.decrypt_cookies(
+                token, COOKIES_BUNDLE.read_text(encoding="utf-8")
+            )
+            if b".youtube.com" not in decoded:
+                raise ValueError("в сборке нет cookies youtube.com")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(decoded)
+            _COOKIES_SOURCE = "bundle"
+            log.info(
+                "Cookies из защищённой сборки: %s (%d байт)",
+                target, len(decoded),
+            )
+            return str(target)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "Не удалось расшифровать cookies.enc (%s) — беру COOKIES_BASE64",
+                exc,
+            )
     raw = _env("COOKIES_BASE64")
     if not raw:
         return None
-    target = work_dir / "cookies.txt"
     try:
         import base64
 
@@ -200,6 +230,7 @@ def _materialize_cookies(work_dir: Path) -> str | None:
             log.warning("COOKIES_BASE64 не похож на cookies.txt — проверьте экспорт")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(decoded)
+        _COOKIES_SOURCE = "env"
         log.info("Cookies записаны: %s (%d байт, env %d симв.)", target, len(decoded), len(cleaned))
         return str(target)
     except Exception as exc:  # noqa: BLE001
@@ -1579,6 +1610,8 @@ async def run_webhook(settings: Settings) -> None:
             "cookie_meta": cookie_meta,
             "cookies_env_set": bool(_env("COOKIES_BASE64")),
             "cookies_env_len": len(_env("COOKIES_BASE64") or ""),
+            "cookies_bundle": COOKIES_BUNDLE.is_file(),
+            "cookies_source": _COOKIES_SOURCE,
         }
         probe = request.query.get("probe") or ""
         if probe:
@@ -1587,7 +1620,8 @@ async def run_webhook(settings: Settings) -> None:
             if cache_map is None:
                 cache_map = {}
                 debug_yt._probe_cache = cache_map
-            entry = cache_map.get(probe)
+            cache_key = probe + (":master" if request.query.get("master") == "1" else "")
+            entry = cache_map.get(cache_key)
             if entry and entry[0] > time.monotonic():
                 return web.json_response({**info, **entry[1]})
             result: dict[str, object] = {"probe": probe}
@@ -1709,6 +1743,13 @@ async def run_webhook(settings: Settings) -> None:
                     from yt_dlp import YoutubeDL
 
                     copy = ytdlp._cookie_copy()
+                    if request.query.get("master") == "1" and ytdlp.cookies:
+                        ytdlp._drop_cookie_copy(copy)
+                        payload = Path(ytdlp.cookies).read_bytes()
+                        fd, tmp_name = tempfile.mkstemp(prefix="youmax-raw-", suffix=".txt")
+                        with os.fdopen(fd, "wb") as handle:
+                            handle.write(payload)
+                        copy = Path(tmp_name)
                     messages: list[str] = []
 
                     class _Logger2:
@@ -1799,6 +1840,7 @@ async def run_webhook(settings: Settings) -> None:
                         return out
 
                     copy = ytdlp._cookie_copy()
+                    raw_copy: Path | None = None
                     try:
                         no_cookies = without_cookies(raw_base)
                         cookie_args = [
@@ -1806,19 +1848,30 @@ async def run_webhook(settings: Settings) -> None:
                             if copy and ytdlp.cookies else arg
                             for arg in raw_base
                         ]
+                        if ytdlp.cookies:
+                            payload = Path(ytdlp.cookies).read_bytes()
+                            fd, raw_name = tempfile.mkstemp(prefix="youmax-raw-", suffix=".txt")
+                            with os.fdopen(fd, "wb") as handle:
+                                handle.write(payload)
+                            raw_copy = Path(raw_name)
+                        master_args = [
+                            arg.replace(str(ytdlp.cookies), str(raw_copy))
+                            if raw_copy and ytdlp.cookies else arg
+                            for arg in raw_base
+                        ]
                         url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
                         variants: list[tuple[str, list[str]]] = [
-                            ("no_cookies_default", no_cookies),
-                            ("with_cookies_default", cookie_args),
-                            ("no_cookies_android_vr", [*no_cookies, "--extractor-args", "youtube:player_client=android_vr"]),
-                            ("no_cookies_ios", [*no_cookies, "--extractor-args", "youtube:player_client=ios"]),
-                            ("no_cookies_web_embedded", [*no_cookies, "--extractor-args", "youtube:player_client=web_embedded"]),
-                            ("no_cookies_tv", [*no_cookies, "--extractor-args", "youtube:player_client=tv"]),
-                            ("no_cookies_mweb", [*no_cookies, "--extractor-args", "youtube:player_client=mweb"]),
-                            ("no_cookies_web_safari", [*no_cookies, "--extractor-args", "youtube:player_client=web_safari"]),
-                            ("no_cookies_web", [*no_cookies, "--extractor-args", "youtube:player_client=web"]),
-                            ("with_cookies_web", [*cookie_args, "--extractor-args", "youtube:player_client=web"]),
-                            ("with_cookies_tv_downgraded", [*cookie_args, "--extractor-args", "youtube:player_client=tv_downgraded"]),
+                            ("master_default", master_args),
+                            ("master_web", [*master_args, "--extractor-args", "youtube:player_client=web"]),
+                            ("master_mweb", [*master_args, "--extractor-args", "youtube:player_client=mweb"]),
+                            ("master_tv_downgraded", [*master_args, "--extractor-args", "youtube:player_client=tv_downgraded"]),
+                            ("master_tv", [*master_args, "--extractor-args", "youtube:player_client=tv"]),
+                            ("master_android_vr", [*master_args, "--extractor-args", "youtube:player_client=android_vr"]),
+                            ("master_ios", [*master_args, "--extractor-args", "youtube:player_client=ios"]),
+                            ("master_web_embedded", [*master_args, "--extractor-args", "youtube:player_client=web_embedded"]),
+                            ("master_web_safari", [*master_args, "--extractor-args", "youtube:player_client=web_safari"]),
+                            ("aug_web", [*cookie_args, "--extractor-args", "youtube:player_client=web"]),
+                            ("aug_tv_downgraded", [*cookie_args, "--extractor-args", "youtube:player_client=tv_downgraded"]),
                         ]
 
                         semaphore = asyncio.Semaphore(2)
@@ -1864,6 +1917,7 @@ async def run_webhook(settings: Settings) -> None:
                         )
                     finally:
                         ytdlp._drop_cookie_copy(copy)
+                        ytdlp._drop_cookie_copy(raw_copy)
                 elif probe == "download":
                     work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
                     work.mkdir(parents=True, exist_ok=True)
@@ -1886,7 +1940,7 @@ async def run_webhook(settings: Settings) -> None:
                     error=f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)}",
                     raw=str(getattr(exc, "details", "") or "")[-800:],
                 )
-            cache_map[probe] = (time.monotonic() + 600, result)
+            cache_map[cache_key] = (time.monotonic() + 600, result)
             return web.json_response({**info, **result})
         if request.query.get("check") != "1":
             return web.json_response(info)
@@ -1941,6 +1995,36 @@ async def run_webhook(settings: Settings) -> None:
         asyncio.get_event_loop().call_later(600, lambda: setattr(debug_yt, "_cached", None))
         return web.json_response(info)
 
+    async def pack_cookies(request: web.Request) -> web.Response:
+        # ВРЕМЕННЫЙ эндпоинт для переноса свежих cookies на Render.
+        # Принимает base64(cookies.txt), шифрует ключом из MAX_BOT_TOKEN
+        # и сразу подменяет рабочий файл для проверки. Будет удалён.
+        if request.query.get("k") != "k7f3m9q2x8v4n6p1" or not settings.token:
+            raise web.HTTPNotFound()
+        raw = (await request.text()).strip()
+        if len(raw) > 40000:
+            return web.json_response({"ok": False, "error": "too large"}, status=413)
+        import base64
+
+        cleaned = "".join(raw.split())
+        cleaned += "=" * (-len(cleaned) % 4)
+        try:
+            payload = base64.b64decode(cleaned, validate=True)
+        except Exception:
+            return web.json_response({"ok": False, "error": "bad base64"}, status=400)
+        if b".youtube.com" not in payload:
+            return web.json_response({"ok": False, "error": "not cookies.txt"}, status=400)
+        blob = cookie_bundle.encrypt_cookies(settings.token, payload)
+        target = Path(settings.cookies) if settings.cookies else settings.work_dir / "cookies.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        cache = getattr(debug_yt, "_probe_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        return web.json_response({
+            "ok": True, "blob": blob, "bytes": len(payload), "written": str(target),
+        })
+
     async def index(_: web.Request) -> web.Response:
         return web.Response(
             text="Youmax MAX Bot · "+VERSION,
@@ -1977,6 +2061,7 @@ async def run_webhook(settings: Settings) -> None:
     app.router.add_post(settings.webhook_path, handle)
     app.router.add_get("/healthz", health)
     app.router.add_get("/debug/yt", debug_yt)
+    app.router.add_post("/debug/pack-cookies-k7f3m9q2x8v4n6p1", pack_cookies)
     # Диагностическая страница вместо удалённого мини-аппа.
     app.router.add_get("/", index)
     app.on_startup.append(on_startup)

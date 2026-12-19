@@ -9,3 +9,6 @@ yt-dlp[default]>=2025.1.1
 
 # ffmpeg для склейки видео+аудио и MP3: на Render системного ffmpeg нет.
 imageio-ffmpeg>=0.5.1
+
+# Шифрование защищённой сборки cookies (cookies.enc) в публичном репозитории.
+cryptography>=42

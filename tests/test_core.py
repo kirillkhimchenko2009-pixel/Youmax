@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx
 
+import cookie_bundle
 from bot import (
     Session,
     Settings,
@@ -37,7 +38,6 @@ from downloader import (
     TooLarge,
     YtDlp,
     _flat_entries,
-    augment_youtube_cookies,
     detect_source,
     extract_link,
     format_selector,
@@ -186,29 +186,7 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(master.read_text(encoding="utf-8"), "# Netscape HTTP Cookie File\n")
             self.assertFalse(Path(captured["cookie_arg"]).exists())
 
-    def test_augment_youtube_cookies_duplicates_google_auth_to_youtube(self) -> None:
-        payload = "\n".join([
-            "# Netscape HTTP Cookie File",
-            "#HttpOnly_.google.com\tTRUE\t/\tTRUE\t2000000000\tSAPISID\tsecret-sap",
-            ".google.com\tTRUE\t/\tFALSE\t2000000000\tSID\tsecret-sid",
-            ".google.com\tTRUE\t/\tFALSE\t2000000000\tNID\tnot-auth",
-            ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tLOGIN_INFO\tlogin",
-            ".youtube.com\tTRUE\t/\tTRUE\t2000000000\t__Secure-1PSIDTS\tpsidts",
-            "#HttpOnly_.google.com\tTRUE\t/\tTRUE\t2000000000\t__Secure-1PSIDTS\tpsidts-dup",
-        ]).encode("utf-8")
-        out = augment_youtube_cookies(payload).decode("utf-8")
-        lines = out.splitlines()
-        self.assertIn(
-            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2000000000\tSAPISID\tsecret-sap",
-            lines,
-        )
-        self.assertIn(".youtube.com\tTRUE\t/\tFALSE\t2000000000\tSID\tsecret-sid", lines)
-        # Не-auth google-cookie и уже существующая youtube-копия не дублируются.
-        self.assertNotIn(".youtube.com\tTRUE\t/\tFALSE\t2000000000\tNID\tnot-auth", lines)
-        self.assertEqual(sum(1 for line in lines if "\t__Secure-1PSIDTS\t" in line and "youtube.com" in line), 1)
-        self.assertEqual(sum(1 for line in lines if "\tSAPISID\t" in line and "youtube.com" in line), 1)
-
-    async def test_cookie_copy_contains_augmented_youtube_auth_cookies(self) -> None:
+    async def test_cookie_copy_keeps_cookies_unchanged(self) -> None:
         import tempfile
         from unittest.mock import AsyncMock
 
@@ -225,18 +203,32 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             seen["cookies"] = Path(cookie_arg).read_text(encoding="utf-8")
             return FakeProcess()
 
+        original = (
+            "# Netscape HTTP Cookie File\n"
+            ".google.com\tTRUE\t/\tFALSE\t2000000000\tSAPISID\tsecret-google\n"
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2000000000\tLOGIN_INFO\tlogin\n"
+            ".youtube.com\tTRUE\t/\tFALSE\t2000000000\t__Secure-3PAPISID\tsecret-yt\n"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             master = Path(tmp) / "cookies.txt"
-            master.write_text(
-                "# Netscape HTTP Cookie File\n"
-                ".google.com\tTRUE\t/\tFALSE\t2000000000\tSAPISID\tsecret-sap\n",
-                encoding="utf-8",
-            )
+            master.write_text(original, encoding="utf-8")
             ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
             with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
                 await ytdlp._run("https://example.com", ["--dump-single-json"])
 
-        self.assertIn(".youtube.com\tTRUE\t/\tFALSE\t2000000000\tSAPISID\tsecret-sap", seen["cookies"])
+        # Значения google.com не должны копироваться на .youtube.com:
+        # у YouTube свои SID/PSID, чужие значения ломают сессию.
+        self.assertEqual(seen["cookies"], original)
+
+    def test_cookie_bundle_roundtrip_and_tamper(self) -> None:
+        payload = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tx\n"
+        blob = cookie_bundle.encrypt_cookies("token-123", payload)
+        self.assertNotIn("LOGIN_INFO", blob)
+        self.assertEqual(cookie_bundle.decrypt_cookies("token-123", blob), payload)
+        with self.assertRaises(Exception):
+            cookie_bundle.decrypt_cookies("other-token", blob)
+        with self.assertRaises(Exception):
+            cookie_bundle.decrypt_cookies("token-123", blob[:-4] + "AAAA")
 
 
 class FormatTests(unittest.TestCase):

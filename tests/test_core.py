@@ -163,21 +163,28 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         import tempfile
         from unittest.mock import AsyncMock
 
+        calls: list[tuple] = []
         captured: dict = {}
 
         class FakeProcess:
-            returncode = 0
+            def __init__(self, returncode: int, stdout: bytes, stderr: bytes) -> None:
+                self.returncode = returncode
+                self._stdout = stdout
+                self._stderr = stderr
 
             async def communicate(self):
-                return b"{}", b""
+                return self._stdout, self._stderr
 
         async def fake_exec(*args, **kwargs):
-            captured["args"] = args
+            calls.append(args)
+            if "--cookies" not in args:
+                # Анонимный запрос упирается в проверку «не бот».
+                return FakeProcess(1, b"", b"ERROR: Sign in to confirm you're not a bot")
             cookie_arg = args[args.index("--cookies") + 1]
             captured["cookie_arg"] = cookie_arg
             # Имитируем yt-dlp: он перезаписывает переданный cookie jar.
             Path(cookie_arg).write_text("испорчено", encoding="utf-8")
-            return FakeProcess()
+            return FakeProcess(0, b"{}", b"")
 
         with tempfile.TemporaryDirectory() as tmp:
             master = Path(tmp) / "cookies.txt"
@@ -187,13 +194,16 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 out = await ytdlp._run("https://example.com", ["--dump-single-json"])
 
             self.assertEqual(out, b"{}")
+            # Первая попытка — без cookies, вторая — с временной копией.
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn("--cookies", calls[0])
             self.assertNotEqual(captured["cookie_arg"], str(master))
             self.assertTrue(Path(captured["cookie_arg"]).name.startswith("youmax-cookies-"))
             # Исходный файл не тронут, временная копия удалена после запуска.
             self.assertEqual(master.read_text(encoding="utf-8"), "# Netscape HTTP Cookie File\n")
             self.assertFalse(Path(captured["cookie_arg"]).exists())
 
-    async def test_cookie_copy_keeps_cookies_unchanged(self) -> None:
+    async def test_ytdlp_prefers_anonymous_mode(self) -> None:
         import tempfile
         from unittest.mock import AsyncMock
 
@@ -206,9 +216,63 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 return b"{}", b""
 
         async def fake_exec(*args, **kwargs):
+            seen["args"] = args
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            master = Path(tmp) / "cookies.txt"
+            master.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            ytdlp = YtDlp("yt-dlp", cookies=str(master), cookies_from_browser="chrome", ffmpeg="")
+            with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
+                await ytdlp._run("https://example.com", ["--dump-single-json"])
+
+            # Если анонимный запрос прошёл, cookies не передаются вовсе.
+            self.assertNotIn("--cookies", seen["args"])
+            self.assertNotIn("--cookies-from-browser", seen["args"])
+            self.assertEqual(master.read_text(encoding="utf-8"), "# Netscape HTTP Cookie File\n")
+
+    async def test_download_falls_back_to_cookies_after_block(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from downloader import BlockedError
+
+        attempts: list[bool] = []
+
+        async def fake_download_via(url, dest, route, **kwargs):
+            attempts.append(kwargs["use_cookies"])
+            if not kwargs["use_cookies"]:
+                raise BlockedError("Sign in to confirm you're not a bot")
+            return dest / "ok.mp4"
+
+        ytdlp = YtDlp("yt-dlp", cookies="cookies.txt", ffmpeg="")
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            with patch.object(ytdlp, "_download_via", side_effect=fake_download_via):
+                path = await ytdlp.download("https://example.com", dest, max_bytes=1024)
+        self.assertEqual(path, dest / "ok.mp4")
+        self.assertEqual(attempts, [False, True])
+
+    async def test_cookie_copy_keeps_cookies_unchanged(self) -> None:
+        import tempfile
+        from unittest.mock import AsyncMock
+
+        seen: dict = {}
+
+        class FakeProcess:
+            def __init__(self, returncode: int, stdout: bytes, stderr: bytes) -> None:
+                self.returncode = returncode
+                self._stdout = stdout
+                self._stderr = stderr
+
+            async def communicate(self):
+                return self._stdout, self._stderr
+
+        async def fake_exec(*args, **kwargs):
+            if "--cookies" not in args:
+                return FakeProcess(1, b"", b"ERROR: Sign in to confirm you're not a bot")
             cookie_arg = args[args.index("--cookies") + 1]
             seen["cookies"] = Path(cookie_arg).read_text(encoding="utf-8")
-            return FakeProcess()
+            return FakeProcess(0, b"{}", b"")
 
         original = (
             "# Netscape HTTP Cookie File\n"

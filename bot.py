@@ -1626,6 +1626,9 @@ async def run_webhook(settings: Settings) -> None:
                 probe
                 + (":master" if request.query.get("master") == "1" else "")
                 + (":" + (request.query.get("case") or "plain_skip") if probe == "diag" else "")
+                + (":" + (request.query.get("vid") or "") + ":" + (request.query.get("pc") or "")
+                   + ":" + (request.query.get("mc") or "") if probe == "diag" else "")
+                + (":" + (request.query.get("vid") or "") if probe == "download" else "")
             )
             entry = cache_map.get(cache_key)
             if entry and entry[0] > time.monotonic() and request.query.get("fresh") != "1":
@@ -1700,7 +1703,29 @@ async def run_webhook(settings: Settings) -> None:
                             True,
                         ),
                     }
-                    entry = cases.get(case)
+                    if case == "anyvideo":
+                        import re as _re
+                        vid = request.query.get("vid") or "jNQXAC9IVRw"
+                        pc = request.query.get("pc") or ""
+                        if not _re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                            result.update(ok=False, error="bad vid")
+                            entry = None
+                        elif pc and not _re.fullmatch(r"[a-z_,]+", pc):
+                            result.update(ok=False, error="bad pc")
+                            entry = None
+                        else:
+                            extracted = "youtube:player_skip=webpage"
+                            if pc:
+                                extracted += f";player_client={pc}"
+                            cases["anyvideo"] = (
+                                f"https://www.youtube.com/watch?v={vid}",
+                                ["--dump-single-json", "--skip-download",
+                                 "--extractor-args", extracted],
+                                request.query.get("mc") == "1",
+                            )
+                            entry = cases["anyvideo"]
+                    else:
+                        entry = cases.get(case)
                     if entry is None:
                         result.update(ok=False, error="unknown case")
                     else:
@@ -1711,21 +1736,10 @@ async def run_webhook(settings: Settings) -> None:
                             base = [
                                 arg for arg in ytdlp._base_args(
                                     cookies=str(copy) if copy else None,
+                                    use_cookies=use_cookies,
                                 )
                                 if arg != "--no-warnings"
                             ]
-                            if not use_cookies:
-                                cleaned: list[str] = []
-                                skip_next = False
-                                for item in base:
-                                    if skip_next:
-                                        skip_next = False
-                                        continue
-                                    if item in ("--cookies", "--cookies-from-browser"):
-                                        skip_next = True
-                                        continue
-                                    cleaned.append(item)
-                                base = cleaned
                             proc = await asyncio.create_subprocess_exec(
                                 *base, "--verbose", *extra, url,
                                 stdout=asyncio.subprocess.PIPE,
@@ -1756,6 +1770,9 @@ async def run_webhook(settings: Settings) -> None:
                                     notes.append(line.strip()[:220])
                             summary: dict[str, object] = {
                                 "case": case,
+                                "vid": request.query.get("vid") or "",
+                                "pc": request.query.get("pc") or "",
+                                "mc": request.query.get("mc") or "",
                                 "elapsed": round(time.monotonic() - started, 1),
                                 "returncode": proc.returncode,
                                 "timed_out": timed_out,
@@ -2055,19 +2072,23 @@ async def run_webhook(settings: Settings) -> None:
                         ytdlp._drop_cookie_copy(copy)
                         ytdlp._drop_cookie_copy(raw_copy)
                 elif probe == "download":
-                    work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
-                    work.mkdir(parents=True, exist_ok=True)
-                    try:
-                        path = await asyncio.wait_for(
-                            ytdlp.download(
-                                "https://www.youtube.com/watch?v=jNQXAC9IVRw",
-                                work, height=240, max_bytes=50 * 1024 * 1024, audio_only=False,
-                            ),
-                            timeout=150,
-                        )
-                        result.update(ok=True, size=path.stat().st_size, name=path.name)
-                    finally:
-                        shutil.rmtree(work, ignore_errors=True)
+                    vid = request.query.get("vid") or "dQw4w9WgXcQ"
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                        result.update(ok=False, error="bad vid")
+                    else:
+                        work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
+                        work.mkdir(parents=True, exist_ok=True)
+                        try:
+                            path = await asyncio.wait_for(
+                                ytdlp.download(
+                                    f"https://www.youtube.com/watch?v={vid}",
+                                    work, height=240, max_bytes=50 * 1024 * 1024, audio_only=False,
+                                ),
+                                timeout=150,
+                            )
+                            result.update(ok=True, size=path.stat().st_size, name=path.name)
+                        finally:
+                            shutil.rmtree(work, ignore_errors=True)
                 else:
                     result.update(ok=False, error="unknown probe")
             except Exception as exc:  # noqa: BLE001

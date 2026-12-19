@@ -310,15 +310,30 @@ class YtDlp:
             except OSError:
                 pass
 
+    def _cookie_modes(self) -> list[bool]:
+        """Режимы cookies по порядку: сначала без них, затем с ними.
+
+        На IP хостингов (Render) анонимные запросы yt-dlp проходят стабильнее:
+        cookies из браузера быстро протухают, и YouTube отвечает «Sign in to
+        confirm you're not a bot» уже из-за невалидной сессии. Поэтому cookies —
+        только запасной вариант, когда анонимный запрос упёрся в проверку.
+        """
+        if self.cookies or self.cookies_from_browser:
+            return [False, True]
+        return [False]
+
     def _base_args(
         self, *, no_playlist: bool = True, proxy: str | None = None,
-        cookies: str | None = None,
+        cookies: str | None = None, use_cookies: bool = True,
     ) -> list[str]:
         """Общие аргументы CLI.
 
         no_playlist=False нужен для целей, где URL сам является плейлистом
         (микс RD<id> рекомендаций): с --no-playlist yt-dlp не раскрывает
         плейлист и отдаёт пустую выдачу.
+
+        use_cookies=False — принудительно анонимный запуск (без файла cookies
+        и без cookies из браузера).
         """
         args = [
             self.binary,
@@ -344,13 +359,14 @@ class YtDlp:
             args += ["--proxy", proxy]
         if self.ffmpeg:
             args += ["--ffmpeg-location", self.ffmpeg]
-        cookie_file = cookies or self.cookies
-        if cookie_file:
-            args += ["--cookies", cookie_file]
-        elif self.cookies_from_browser:
-            # YouTube требует войти («Sign in to confirm you're not a bot»);
-            # cookies авторизованного браузера снимают это требование.
-            args += ["--cookies-from-browser", self.cookies_from_browser]
+        if use_cookies:
+            cookie_file = cookies or self.cookies
+            if cookie_file:
+                args += ["--cookies", cookie_file]
+            elif self.cookies_from_browser:
+                # Запасной вариант, если анонимный запрос упёрся в проверку
+                # «Sign in to confirm you're not a bot».
+                args += ["--cookies-from-browser", self.cookies_from_browser]
         return args
 
     async def _run(self, url: str, extra: list[str], *, no_playlist: bool = True) -> bytes:
@@ -362,36 +378,49 @@ class YtDlp:
         содержательную.
         """
         last: DownloadError | None = None
+        modes = self._cookie_modes()
         for route in self._routes():
-            cookie_copy = self._cookie_copy()
-            try:
-                args = [
-                    *self._base_args(
-                        no_playlist=no_playlist, proxy=route,
-                        cookies=str(cookie_copy) if cookie_copy else None,
-                    ),
-                    *extra,
-                ]
-                process = await asyncio.create_subprocess_exec(
-                    *args,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, stderr = await process.communicate()
-            finally:
-                self._drop_cookie_copy(cookie_copy)
-            if process.returncode == 0:
-                if route != self._good_route:
-                    log.info("Маршрут yt-dlp: %s", route or "прямое подключение")
-                    self._good_route = route
-                    self._good_route_at = time.monotonic()
-                return stdout
-            last = self._error(stderr.decode("utf-8", "replace"))
-            # Блок или сетевой сбой именно на этом адресе — повод попробовать
-            # следующий маршрут. Приватное видео и прочее смысла повторять нет.
-            if isinstance(last, (BlockedError, NetworkError)):
-                continue
-            raise last
+            for use_cookies in modes:
+                cookie_copy = self._cookie_copy() if use_cookies else None
+                try:
+                    args = [
+                        *self._base_args(
+                            no_playlist=no_playlist, proxy=route,
+                            cookies=str(cookie_copy) if cookie_copy else None,
+                            use_cookies=use_cookies,
+                        ),
+                        *extra,
+                    ]
+                    process = await asyncio.create_subprocess_exec(
+                        *args,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout, stderr = await process.communicate()
+                finally:
+                    self._drop_cookie_copy(cookie_copy)
+                if process.returncode == 0:
+                    if route != self._good_route:
+                        log.info("Маршрут yt-dlp: %s", route or "прямое подключение")
+                        self._good_route = route
+                        self._good_route_at = time.monotonic()
+                    return stdout
+                last = self._error(stderr.decode("utf-8", "replace"))
+                if isinstance(last, NetworkError):
+                    # Сеть не работает на этом маршруте — cookies не помогут,
+                    # сразу переходим к следующему адресу.
+                    break
+                if isinstance(last, BlockedError):
+                    # Анонимный запрос упёрся в проверку — пробуем тот же
+                    # маршрут с cookies; если и это не помогло, идём дальше.
+                    log.info(
+                        "YouTube просит вход (%s), пробую %s",
+                        route or "прямое подключение",
+                        "с cookies" if not use_cookies else "следующий маршрут",
+                    )
+                    continue
+                # Приватное видео и прочие окончательные ошибки не повторяем.
+                raise last
         raise last or SourceUnavailable("yt-dlp не смог получить данные.")
 
     async def probe(self, url: str) -> MediaInfo:
@@ -592,18 +621,24 @@ class YtDlp:
         dest.mkdir(parents=True, exist_ok=True)
         last: DownloadError | None = None
         for route in self._routes():
-            try:
-                return await self._download_via(
-                    url, dest, route,
-                    height=height, max_bytes=max_bytes, audio_only=audio_only, progress=progress,
-                    section=section,
-                )
-            except BlockedError as exc:
-                # Этот IP YouTube отказывается обслуживать — пробуем следующий.
-                last = exc
-                log.info("Маршрут %s заблокирован, пробую запасной", route or "прямое подключение")
-                for leftover in dest.glob("*"):
-                    leftover.unlink(missing_ok=True)
+            for use_cookies in self._cookie_modes():
+                try:
+                    return await self._download_via(
+                        url, dest, route,
+                        height=height, max_bytes=max_bytes, audio_only=audio_only,
+                        progress=progress, section=section, use_cookies=use_cookies,
+                    )
+                except BlockedError as exc:
+                    # Проверка «не бот»: сначала пробуем cookies на этом же
+                    # маршруте, затем следующий адрес.
+                    last = exc
+                    log.info(
+                        "Маршрут %s заблокирован (%s), пробую дальше",
+                        route or "прямое подключение",
+                        "без cookies" if not use_cookies else "с cookies",
+                    )
+                    for leftover in dest.glob("*"):
+                        leftover.unlink(missing_ok=True)
         raise last or SourceUnavailable("Не удалось скачать видео.")
 
     async def _download_via(
@@ -617,14 +652,16 @@ class YtDlp:
         audio_only: bool,
         progress: Callable[[float], None] | None,
         section: tuple[str, str] | None = None,
+        use_cookies: bool = True,
     ) -> Path:
-        cookie_copy = self._cookie_copy()
+        cookie_copy = self._cookie_copy() if use_cookies else None
         process = None
         try:
             args = [
                 *self._base_args(
                     proxy=route,
                     cookies=str(cookie_copy) if cookie_copy else None,
+                    use_cookies=use_cookies,
                 ),
                 "--newline",
                 "--no-part",

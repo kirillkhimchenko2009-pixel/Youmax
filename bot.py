@@ -1628,7 +1628,7 @@ async def run_webhook(settings: Settings) -> None:
                 + (":" + (request.query.get("case") or "plain_skip") if probe == "diag" else "")
             )
             entry = cache_map.get(cache_key)
-            if entry and entry[0] > time.monotonic():
+            if entry and entry[0] > time.monotonic() and request.query.get("fresh") != "1":
                 return web.json_response({**info, **entry[1]})
             result: dict[str, object] = {"probe": probe}
             try:
@@ -1651,37 +1651,55 @@ async def run_webhook(settings: Settings) -> None:
                     # Одна диагностическая команда yt-dlp без параллельных
                     # процессов (на Render Free это приводило к OOM).
                     case = request.query.get("case") or "plain_skip"
-                    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-                    cases: dict[str, list[str]] = {
-                        "plain": [
-                            "--dump-single-json", "--skip-download",
-                        ],
-                        "plain_skip": [
-                            "--dump-single-json", "--skip-download",
-                            "--extractor-args", "youtube:player_skip=webpage",
-                        ],
-                        "comments": [
-                            "--dump-single-json", "--skip-download", "--write-comments",
-                            "--extractor-args", "youtube:max_comments=3,all,0;comment_sort=top",
-                        ],
-                        "comments_skip": [
-                            "--dump-single-json", "--skip-download", "--write-comments",
-                            "--extractor-args", "youtube:max_comments=3,all,0;comment_sort=top;player_skip=webpage",
-                        ],
-                        "comments_web": [
-                            "--dump-single-json", "--skip-download", "--write-comments",
-                            "--extractor-args", "youtube:max_comments=3,all,0;comment_sort=top;player_client=web",
-                        ],
-                        "comments_web_skip": [
-                            "--dump-single-json", "--skip-download", "--write-comments",
-                            "--extractor-args", "youtube:max_comments=3,all,0;comment_sort=top;player_client=web;player_skip=webpage",
-                        ],
+                    rick = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                    jungle = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+                    comment_args = "youtube:max_comments=3,all,0;comment_sort=top"
+                    skip_args = "youtube:player_skip=webpage"
+                    # (URL, аргументы, передавать ли cookies)
+                    cases: dict[str, tuple[str, list[str], bool]] = {
+                        "plain_skip": (
+                            rick,
+                            ["--dump-single-json", "--skip-download",
+                             "--extractor-args", skip_args],
+                            True,
+                        ),
+                        "plain_skip_nocookies": (
+                            rick,
+                            ["--dump-single-json", "--skip-download",
+                             "--extractor-args", skip_args],
+                            False,
+                        ),
+                        "jungle_skip": (
+                            jungle,
+                            ["--dump-single-json", "--skip-download",
+                             "--extractor-args", skip_args],
+                            True,
+                        ),
+                        "comments_skip": (
+                            rick,
+                            ["--dump-single-json", "--skip-download", "--write-comments",
+                             "--extractor-args", comment_args + ";player_skip=webpage"],
+                            True,
+                        ),
+                        "comments_skip_nocookies": (
+                            rick,
+                            ["--dump-single-json", "--skip-download", "--write-comments",
+                             "--extractor-args", comment_args + ";player_skip=webpage"],
+                            False,
+                        ),
+                        "comments_web_skip": (
+                            rick,
+                            ["--dump-single-json", "--skip-download", "--write-comments",
+                             "--extractor-args", comment_args + ";player_client=web;player_skip=webpage"],
+                            True,
+                        ),
                     }
-                    extra = cases.get(case)
-                    if extra is None:
+                    entry = cases.get(case)
+                    if entry is None:
                         result.update(ok=False, error="unknown case")
                     else:
-                        copy = ytdlp._cookie_copy()
+                        url, extra, use_cookies = entry
+                        copy = ytdlp._cookie_copy() if use_cookies else None
                         started = time.monotonic()
                         try:
                             base = [
@@ -1690,6 +1708,18 @@ async def run_webhook(settings: Settings) -> None:
                                 )
                                 if arg != "--no-warnings"
                             ]
+                            if not use_cookies:
+                                cleaned: list[str] = []
+                                skip_next = False
+                                for item in base:
+                                    if skip_next:
+                                        skip_next = False
+                                        continue
+                                    if item in ("--cookies", "--cookies-from-browser"):
+                                        skip_next = True
+                                        continue
+                                    cleaned.append(item)
+                                base = cleaned
                             proc = await asyncio.create_subprocess_exec(
                                 *base, "--verbose", *extra, url,
                                 stdout=asyncio.subprocess.PIPE,

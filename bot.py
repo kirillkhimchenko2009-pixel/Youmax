@@ -1641,6 +1641,63 @@ async def run_webhook(settings: Settings) -> None:
                         ok=bool(items), count=len(items),
                         titles=[item.title[:50] for item in items[:3]],
                     )
+                elif probe == "commentsdiag":
+                    copy = ytdlp._cookie_copy()
+                    try:
+                        base = ytdlp._base_args(cookies=str(copy) if copy else None)
+                        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                        comment_args = ["youtube:max_comments=3,all,0;comment_sort=top"]
+                        variants = [
+                            ("base", ["--dump-single-json", "--skip-download"]),
+                            ("wc", ["--dump-single-json", "--skip-download", "--write-comments"]),
+                            ("wc_comm", ["--dump-single-json", "--skip-download", "--write-comments",
+                                         "--extractor-args", *comment_args]),
+                            ("wc_web", ["--dump-single-json", "--skip-download", "--write-comments",
+                                        "--extractor-args", "youtube:player_client=web;max_comments=3,all,0;comment_sort=top"]),
+                            ("wc_web_safari", ["--dump-single-json", "--skip-download", "--write-comments",
+                                               "--extractor-args", "youtube:player_client=web_safari;max_comments=3,all,0;comment_sort=top"]),
+                            ("wc_web_verbose", ["--dump-single-json", "--skip-download", "--write-comments", "--verbose",
+                                                "--extractor-args", *comment_args]),
+                        ]
+
+                        async def run_one(name: str, extra: list[str]) -> dict[str, object]:
+                            cmd = [*base, *extra, url]
+                            try:
+                                proc = await asyncio.create_subprocess_exec(
+                                    *cmd,
+                                    stdout=asyncio.subprocess.PIPE,
+                                    stderr=asyncio.subprocess.PIPE,
+                                )
+                                out, err = await asyncio.wait_for(proc.communicate(), timeout=50)
+                            except asyncio.TimeoutError:
+                                return {"variant": name, "error": "timeout"}
+                            text = (err or b"").decode("utf-8", "replace")
+                            if proc.returncode == 0:
+                                try:
+                                    data = json.loads((out or b"").decode("utf-8", "replace"))
+                                except ValueError:
+                                    data = {}
+                                return {
+                                    "variant": name, "ok": True,
+                                    "comments": len(data.get("comments") or []),
+                                    "formats": len(data.get("formats") or []),
+                                    "title": (data.get("title") or "")[:50],
+                                }
+                            error = ""
+                            notes: list[str] = []
+                            for line in text.splitlines():
+                                if "ERROR:" in line:
+                                    error = line.strip()[:240]
+                                low = line.lower()
+                                if any(k in low for k in ("no player", "player url", "client", "warning", "sign in", "traceback")):
+                                    if "set-cookie" not in low and "cookie:" not in low:
+                                        notes.append(line.strip()[:200])
+                            return {"variant": name, "ok": False, "error": error, "notes": notes[-12:]}
+
+                        results = await asyncio.gather(*[run_one(n, e) for n, e in variants])
+                        result.update(ok=True, results=list(results))
+                    finally:
+                        ytdlp._drop_cookie_copy(copy)
                 elif probe == "auth":
                     # Как сам yt-dlp видит cookies: загружает ли их и считает
                     # ли сессию авторизованной (от этого зависит выбор клиента).
@@ -1995,36 +2052,6 @@ async def run_webhook(settings: Settings) -> None:
         asyncio.get_event_loop().call_later(600, lambda: setattr(debug_yt, "_cached", None))
         return web.json_response(info)
 
-    async def pack_cookies(request: web.Request) -> web.Response:
-        # ВРЕМЕННЫЙ эндпоинт для переноса свежих cookies на Render.
-        # Принимает base64(cookies.txt), шифрует ключом из MAX_BOT_TOKEN
-        # и сразу подменяет рабочий файл для проверки. Будет удалён.
-        if request.query.get("k") != "k7f3m9q2x8v4n6p1" or not settings.token:
-            raise web.HTTPNotFound()
-        raw = (await request.text()).strip()
-        if len(raw) > 40000:
-            return web.json_response({"ok": False, "error": "too large"}, status=413)
-        import base64
-
-        cleaned = "".join(raw.split())
-        cleaned += "=" * (-len(cleaned) % 4)
-        try:
-            payload = base64.b64decode(cleaned, validate=True)
-        except Exception:
-            return web.json_response({"ok": False, "error": "bad base64"}, status=400)
-        if b".youtube.com" not in payload:
-            return web.json_response({"ok": False, "error": "not cookies.txt"}, status=400)
-        blob = cookie_bundle.encrypt_cookies(settings.token, payload)
-        target = Path(settings.cookies) if settings.cookies else settings.work_dir / "cookies.txt"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(payload)
-        cache = getattr(debug_yt, "_probe_cache", None)
-        if isinstance(cache, dict):
-            cache.clear()
-        return web.json_response({
-            "ok": True, "blob": blob, "bytes": len(payload), "written": str(target),
-        })
-
     async def index(_: web.Request) -> web.Response:
         return web.Response(
             text="Youmax MAX Bot · "+VERSION,
@@ -2061,7 +2088,6 @@ async def run_webhook(settings: Settings) -> None:
     app.router.add_post(settings.webhook_path, handle)
     app.router.add_get("/healthz", health)
     app.router.add_get("/debug/yt", debug_yt)
-    app.router.add_post("/debug/pack-cookies-k7f3m9q2x8v4n6p1", pack_cookies)
     # Диагностическая страница вместо удалённого мини-аппа.
     app.router.add_get("/", index)
     app.on_startup.append(on_startup)

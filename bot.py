@@ -1675,6 +1675,12 @@ async def run_webhook(settings: Settings) -> None:
                              "--extractor-args", skip_args],
                             True,
                         ),
+                        "jungle_skip_nocookies": (
+                            jungle,
+                            ["--dump-single-json", "--skip-download",
+                             "--extractor-args", skip_args],
+                            False,
+                        ),
                         "comments_skip": (
                             rick,
                             ["--dump-single-json", "--skip-download", "--write-comments",

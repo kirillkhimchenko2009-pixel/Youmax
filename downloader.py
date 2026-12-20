@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import urlparse
 
+import httpx
+
 log = logging.getLogger(__name__)
 
 # Player-клиенты YouTube для диагностики и запасных попыток.

@@ -1121,6 +1121,28 @@ class YtDlp:
                     )
                     for leftover in dest.glob("*"):
                         leftover.unlink(missing_ok=True)
+                    # Как в Borodutch/VideoDownloadBot: если yt-dlp не нашёл
+                    # выбранный формат, пробуем mweb с готовым форматом 18
+                    # (360p mp4 со звуком), затем best.
+                    if (
+                        isinstance(exc, SourceUnavailable)
+                        and ("формат" in str(exc).lower() or "format" in (exc.details or "").lower())
+                    ):
+                        try:
+                            log.info("Формат недоступен — пробую mweb + 18/b")
+                            return await self._download_via(
+                                url, dest, route,
+                                height=height, max_bytes=max_bytes, audio_only=audio_only,
+                                progress=progress, section=section, use_cookies=False,
+                                player_client="mweb", mode="anonymous+mweb+18",
+                                format_override="18/b",
+                            )
+                        except TooLarge:
+                            raise
+                        except (BlockedError, SourceUnavailable) as retry_exc:
+                            last = retry_exc
+                            for leftover in dest.glob("*"):
+                                leftover.unlink(missing_ok=True)
         if isinstance(last, BlockedError) and detect_source(url) == "youtube":
             log.info("YouTube заблокировал все клиенты — пробую Invidious")
             try:
@@ -1152,6 +1174,7 @@ class YtDlp:
         mode: str = "",
         socket_timeout: int | None = None,
         retries: int | None = None,
+        format_override: str | None = None,
     ) -> Path:
         cookie_copy = self._cookie_copy() if use_cookies else None
         process = None
@@ -1166,7 +1189,7 @@ class YtDlp:
                 "--newline",
                 "--no-part",
                 "-f",
-                format_selector(height, audio_only),
+                format_override or format_selector(height, audio_only),
                 "-o",
                 str(dest / "%(id)s.%(ext)s"),
             ]

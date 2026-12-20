@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 
 import cookie_bundle
+import warp_egress
 from downloader import (
     CLIENT_CANDIDATES,
     DownloadError,
@@ -88,7 +89,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.10-youmax"
+VERSION = "2.1.11-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1482,9 +1483,19 @@ def build_api(settings: Settings) -> MaxClient:
 
 
 def build_ytdlp(settings: Settings) -> YtDlp:
+    proxy = settings.proxy
+    # На Render адрес хостинга часто упирается в «Sign in to confirm you're
+    # not a bot». Поднимаем локальный WARP-прокси (usque), как в популярных
+    # ботах, и пускаем трафик YouTube через него. Если не вышло — напрямую.
+    if not proxy and not settings.proxy_pool and warp_egress.enabled():
+        try:
+            proxy = warp_egress.ensure_proxy(settings.work_dir)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("WARP-прокси не поднялся: %s", exc)
+            proxy = None
     return YtDlp(
         settings.ytdlp,
-        proxy=settings.proxy,
+        proxy=proxy,
         proxy_pool=settings.proxy_pool,
         cookies=settings.cookies,
         cookies_from_browser=settings.cookies_from_browser,
@@ -1612,8 +1623,24 @@ async def run_webhook(settings: Settings) -> None:
             "cookies_source": _COOKIES_SOURCE,
             "proxy_set": bool(getattr(ytdlp, "proxy", None)),
             "proxy_pool_len": len(getattr(ytdlp, "proxy_pool", ()) or ()),
+            "warp": warp_egress.status(),
         }
         probe = request.query.get("probe") or ""
+        if probe == "warp":
+            if request.query.get("retry") == "1":
+                proxy_url = warp_egress.ensure_proxy(settings.work_dir)
+                if proxy_url:
+                    ytdlp.proxy = proxy_url
+            result: dict[str, object] = {
+                "version": VERSION, "probe": "warp",
+                "warp": warp_egress.status(),
+                "proxy_set": bool(getattr(ytdlp, "proxy", None)),
+            }
+            if request.query.get("check") == "1":
+                result["check"] = warp_egress.check_proxy(
+                    getattr(ytdlp, "proxy", None) or warp_egress.PROXY_URL,
+                )
+            return web.json_response({**info, **result, "ok": bool(result.get("check", {}).get("ok")) if isinstance(result.get("check"), dict) else bool(warp_egress.status().get("state", "").startswith("ok"))})
         if probe == "recent":
             return web.json_response({**info, "probe": "recent", "events": list(RECENT)})
         if probe:

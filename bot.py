@@ -68,7 +68,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.4-youmax"
+VERSION = "2.1.5-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1589,7 +1589,7 @@ async def run_webhook(settings: Settings) -> None:
                 debug_yt._probe_cache = cache_map
             cache_key = (
                 probe
-                + (":" + (request.query.get("vid") or "") if probe == "download" else "")
+                + (":" + (request.query.get("vid") or "") if probe in ("download", "clients") else "")
             )
             entry = cache_map.get(cache_key)
             if entry and entry[0] > time.monotonic() and request.query.get("fresh") != "1":
@@ -1611,6 +1611,22 @@ async def run_webhook(settings: Settings) -> None:
                         ok=bool(items), count=len(items),
                         titles=[item.title[:50] for item in items[:3]],
                     )
+                elif probe == "clients":
+                    vid = request.query.get("vid") or "jNQXAC9IVRw"
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                        result.update(ok=False, error="bad vid")
+                    else:
+                        report = await asyncio.wait_for(
+                            ytdlp.clients_report(
+                                f"https://www.youtube.com/watch?v={vid}"
+                            ),
+                            timeout=180,
+                        )
+                        result.update(
+                            ok=any(item["ok"] for item in report),
+                            working=[i["client"] for i in report if i["ok"]],
+                            clients=report,
+                        )
                 elif probe == "download":
                     vid = request.query.get("vid") or "dQw4w9WgXcQ"
                     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):

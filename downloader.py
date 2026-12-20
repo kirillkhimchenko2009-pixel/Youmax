@@ -32,6 +32,13 @@ FREE_PROXY_SOURCES = (
 )
 FREE_PROXY_TTL = 600
 
+# Player-клиенты YouTube для диагностики и подбора рабочего варианта с IP
+# хостинга: часть из них не требует PO-token, часть — требует.
+CLIENT_CANDIDATES = (
+    "web", "tv", "tv_simply", "web_safari",
+    "mweb", "ios", "android", "android_vr",
+)
+
 LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".ogg", ".wav"}
@@ -600,6 +607,68 @@ class YtDlp:
             thumbnail_area=thumb_area,
             channel_id=str(data.get("channel_id") or data.get("uploader_id") or ""),
         )
+
+    async def clients_report(
+        self, url: str, clients: Sequence[str] = CLIENT_CANDIDATES,
+    ) -> list[dict[str, object]]:
+        """Проверяет по очереди player-клиенты YouTube и возвращает отчёт.
+
+        Нужен только для диагностики (/debug/yt?probe=clients): какие клиенты
+        отдают метаданные с конкретного IP, а какие упираются в проверку
+        «Sign in to confirm you're not a bot».
+        """
+        report: list[dict[str, object]] = []
+        for client in clients:
+            started = time.monotonic()
+            args = [
+                *self._base_args(
+                    use_cookies=False, player_client=client,
+                    socket_timeout=8, retries=0,
+                ),
+                "--dump-single-json", "--skip-download", url,
+            ]
+            process = None
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(), timeout=20,
+                )
+            except asyncio.TimeoutError:
+                if process is not None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.communicate()
+                report.append({
+                    "client": client, "ok": False, "error": "timeout",
+                    "seconds": round(time.monotonic() - started, 1),
+                })
+                continue
+            except OSError as exc:
+                report.append({
+                    "client": client, "ok": False, "error": f"OSError: {exc}",
+                    "seconds": round(time.monotonic() - started, 1),
+                })
+                continue
+            elapsed = round(time.monotonic() - started, 1)
+            if process.returncode == 0:
+                report.append({"client": client, "ok": True, "seconds": elapsed})
+            else:
+                text = stderr.decode("utf-8", "replace")
+                line = next(
+                    (part.strip() for part in text.splitlines() if "ERROR:" in part),
+                    text.strip().splitlines()[-1] if text.strip() else "unknown",
+                )
+                report.append({
+                    "client": client, "ok": False, "seconds": elapsed,
+                    "error": line[:160],
+                })
+        return report
 
     async def search(self, query: str, limit: int = 6, *, page: int = 1) -> list[MediaInfo]:
         """Поиск на YouTube через yt-dlp (flat: без полной загрузки форматов).

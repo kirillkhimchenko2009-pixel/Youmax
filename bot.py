@@ -29,6 +29,7 @@ import httpx
 
 import cookie_bundle
 from downloader import (
+    CLIENT_CANDIDATES,
     DownloadError,
     MediaInfo,
     TooLarge,
@@ -1621,9 +1622,11 @@ async def run_webhook(settings: Settings) -> None:
             if cache_map is None:
                 cache_map = {}
                 debug_yt._probe_cache = cache_map
+            raw_clients = request.query.get("clients") or ""
             cache_key = (
                 probe
                 + (":" + (request.query.get("vid") or "") if probe in ("download", "clients") else "")
+                + (":" + raw_clients if probe == "clients" else "")
             )
             entry = cache_map.get(cache_key)
             if entry and entry[0] > time.monotonic() and request.query.get("fresh") != "1":
@@ -1650,9 +1653,12 @@ async def run_webhook(settings: Settings) -> None:
                     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
                         result.update(ok=False, error="bad vid")
                     else:
+                        names = tuple(
+                            item.strip() for item in raw_clients.split(",") if item.strip()
+                        ) or CLIENT_CANDIDATES
                         report = await asyncio.wait_for(
                             ytdlp.clients_report(
-                                f"https://www.youtube.com/watch?v={vid}"
+                                f"https://www.youtube.com/watch?v={vid}", names,
                             ),
                             timeout=180,
                         )

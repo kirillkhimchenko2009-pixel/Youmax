@@ -1762,6 +1762,7 @@ async def run_webhook(settings: Settings) -> None:
                     ok=False,
                     error=f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)}",
                     raw=str(getattr(exc, "details", "") or "")[-800:],
+                    fallback_error=getattr(ytdlp, "last_fallback_error", ""),
                 )
             cache_map[cache_key] = (time.monotonic() + 600, result)
             return web.json_response({**info, **result})

@@ -260,6 +260,47 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clients, [None, *FALLBACK_CLIENTS, None])
         self.assertEqual(attempts, [False] * (len(FALLBACK_CLIENTS) + 1) + [True])
 
+    async def test_run_falls_back_to_free_proxy_anonymously(self) -> None:
+        import tempfile
+        from unittest.mock import AsyncMock
+
+        from downloader import parse_proxy_list
+
+        self.assertEqual(
+            parse_proxy_list("# c\n1.2.3.4:8080\nhttp://5.6.7.8:80\nbad\n1.2.3.4:8080\n"),
+            ["1.2.3.4:8080"],
+        )
+        calls: list[tuple] = []
+
+        class FakeProcess:
+            def __init__(self, returncode: int, stdout: bytes, stderr: bytes) -> None:
+                self.returncode = returncode
+                self._stdout = stdout
+                self._stderr = stderr
+
+            async def communicate(self):
+                return self._stdout, self._stderr
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            proxy = args[args.index("--proxy") + 1] if "--proxy" in args else ""
+            if proxy == "http://1.2.3.4:8080":
+                self.assertNotIn("--cookies", args)
+                self.assertNotIn("--cookies-from-browser", args)
+                return FakeProcess(0, b"{}", b"")
+            return FakeProcess(1, b"", b"ERROR: Sign in to confirm you're not a bot")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            master = Path(tmp) / "cookies.txt"
+            master.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
+            with patch.object(
+                ytdlp, "_free_proxies", new=AsyncMock(return_value=["1.2.3.4:8080"]),
+            ), patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
+                out = await ytdlp._run("https://example.com", ["--dump-single-json"])
+        self.assertEqual(out, b"{}")
+        self.assertEqual(ytdlp.last_mode, "anonymous+free-proxy")
+
     async def test_cookie_copy_keeps_cookies_unchanged(self) -> None:
         import tempfile
         from unittest.mock import AsyncMock

@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import tempfile
@@ -19,7 +20,17 @@ from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import urlparse
 
+import httpx
+
 log = logging.getLogger(__name__)
+
+# Публичные списки HTTP-прокси (CDN jsDelivr, доступен с Render). Используются
+# только как последний шанс, когда IP хостинга YouTube закрыл проверкой «не бот».
+FREE_PROXY_SOURCES = (
+    "https://cdn.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/http.txt",
+    "https://cdn.jsdelivr.net/gh/monosans/proxy-list@main/proxies/http.txt",
+)
+FREE_PROXY_TTL = 600
 
 # Клиенты YouTube, которые пробуем анонимно, если клиенты по умолчанию
 # упёрлись в «Sign in to confirm you're not a bot». Клиенты из списка
@@ -135,6 +146,26 @@ class MediaInfo:
 
     def will_be_too_large(self, limit_mb: int = MAX_VIDEO_MB) -> bool:
         return bool(self.duration) and self.estimated_bytes() > limit_mb * 1024 * 1024
+
+
+def parse_proxy_list(text: str) -> list[str]:
+    """Достаёт адреса вида ip:port из текстового списка прокси."""
+    result: list[str] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "://" in line or "/" in line:
+            continue
+        host, sep, port = line.rpartition(":")
+        if not sep or not host or not port.isdigit():
+            continue
+        address = f"{host}:{port}"
+        if address not in result:
+            result.append(address)
+    return result
+
+
+def _proxy_url(address: str) -> str:
+    return address if "://" in address else f"http://{address}"
 
 
 def _flat_entries(stdout: bytes) -> list[MediaInfo]:
@@ -263,6 +294,9 @@ class YtDlp:
         self._good_route_at: float = 0.0
         # Режим последнего успешного запуска — для диагностики /debug/yt.
         self.last_mode = ""
+        # Кэш найденных публичных прокси и время поиска.
+        self._free_proxy_cache: list[str] = []
+        self._free_proxy_at = 0.0
 
     def _routes(self) -> list[str | None]:
         """Маршруты по порядку: основной прокси, запасные, затем прямой доступ.
@@ -331,6 +365,64 @@ class YtDlp:
         if self.cookies or self.cookies_from_browser:
             attempts.append((True, None))
         return attempts
+
+    async def _free_proxies(self) -> list[str]:
+        """Ищет несколько живых публичных HTTP-прокси, доступных для YouTube.
+
+        Список берётся с jsDelivr, затем небольшими партиями проверяется
+        доступность https://www.youtube.com/generate_204 через каждый прокси.
+        Результат кэшируется, чтобы не делать это на каждый запрос.
+        """
+        if self._free_proxy_at and time.monotonic() - self._free_proxy_at < FREE_PROXY_TTL:
+            return list(self._free_proxy_cache)
+        self._free_proxy_at = time.monotonic()
+        self._free_proxy_cache = []
+        candidates: list[str] = []
+        try:
+            async with httpx.AsyncClient(
+                timeout=8.0, follow_redirects=True, trust_env=False,
+            ) as client:
+                responses = await asyncio.gather(
+                    *(client.get(url) for url in FREE_PROXY_SOURCES),
+                    return_exceptions=True,
+                )
+            for response in responses:
+                if isinstance(response, httpx.Response) and response.status_code == 200:
+                    candidates.extend(parse_proxy_list(response.text))
+        except Exception as exc:  # noqa: BLE001
+            log.info("Не удалось получить список публичных прокси: %s", exc)
+            return []
+        candidates = list(dict.fromkeys(candidates))
+        random.shuffle(candidates)
+        working: list[str] = []
+        for start in range(0, min(len(candidates), 240), 80):
+            batch = candidates[start:start + 80]
+            semaphore = asyncio.Semaphore(40)
+
+            async def check(address: str) -> str | None:
+                async with semaphore:
+                    try:
+                        async with httpx.AsyncClient(
+                            proxy=_proxy_url(address), timeout=4.0,
+                            trust_env=False, follow_redirects=False,
+                        ) as client:
+                            response = await client.get(
+                                "https://www.youtube.com/generate_204"
+                            )
+                            if response.status_code in (200, 204):
+                                return address
+                    except Exception:  # noqa: BLE001
+                        return None
+                    return None
+
+            found = await asyncio.gather(*(check(item) for item in batch))
+            working.extend(item for item in found if item)
+            if len(working) >= 3:
+                break
+        self._free_proxy_cache = working[:5]
+        if self._free_proxy_cache:
+            log.info("Найдено публичных прокси для YouTube: %d", len(self._free_proxy_cache))
+        return list(self._free_proxy_cache)
 
     @staticmethod
     def _mode_name(use_cookies: bool, player_client: str | None) -> str:
@@ -439,6 +531,36 @@ class YtDlp:
                     continue
                 # Приватное видео и прочие окончательные ошибки не повторяем.
                 raise last
+        # IP хостинга заблокирован проверкой «не бот» — пробуем публичные
+        # прокси (только анонимно, без передачи cookies чужим серверам).
+        if isinstance(last, BlockedError):
+            for address in await self._free_proxies():
+                args = [
+                    *self._base_args(
+                        no_playlist=no_playlist, proxy=_proxy_url(address), use_cookies=False,
+                    ),
+                    *extra,
+                ]
+                try:
+                    process = await asyncio.create_subprocess_exec(
+                        *args,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout, stderr = await process.communicate()
+                except OSError:
+                    continue
+                if process.returncode == 0:
+                    self.last_mode = "anonymous+free-proxy"
+                    cache = [address] + [p for p in self._free_proxy_cache if p != address]
+                    self._free_proxy_cache = cache
+                    log.info("Сработал публичный прокси: %s", address)
+                    return stdout
+                error = self._error(stderr.decode("utf-8", "replace"))
+                if isinstance(error, (BlockedError, NetworkError)):
+                    last = error
+                    continue
+                raise error
         raise last or SourceUnavailable("yt-dlp не смог получить данные.")
 
     async def probe(self, url: str) -> MediaInfo:
@@ -655,6 +777,22 @@ class YtDlp:
                     log.info(
                         "Маршрут %s заблокирован (%s), пробую дальше",
                         route or "прямое подключение", mode,
+                    )
+                    for leftover in dest.glob("*"):
+                        leftover.unlink(missing_ok=True)
+        if isinstance(last, BlockedError):
+            for address in await self._free_proxies():
+                try:
+                    return await self._download_via(
+                        url, dest, _proxy_url(address),
+                        height=height, max_bytes=max_bytes, audio_only=audio_only,
+                        progress=progress, section=section, use_cookies=False,
+                        mode="anonymous+free-proxy",
+                    )
+                except (BlockedError, NetworkError) as exc:
+                    last = exc
+                    log.info(
+                        "Публичный прокси %s не подошёл: %s", address, type(exc).__name__,
                     )
                     for leftover in dest.glob("*"):
                         leftover.unlink(missing_ok=True)

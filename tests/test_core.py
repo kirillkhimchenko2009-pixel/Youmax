@@ -174,6 +174,16 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(picked["audio"]["url"], "a128")
         only_audio = YtDlp._pick_invidious_formats(data, None, True)
         self.assertEqual(only_audio["audio"]["url"], "a128")
+        # У части инстансов нет qualityLabel/height — высоту берём по itag.
+        bare = {
+            "adaptiveFormats": [
+                {"type": 'video/mp4; codecs="avc1.640028"', "itag": 137, "bitrate": "2500", "url": "v1080"},
+                {"type": 'video/mp4; codecs="avc1.4D4015"', "itag": 133, "bitrate": "300", "url": "v240"},
+                {"type": 'audio/mp4; codecs="mp4a.40.2"', "itag": 140, "bitrate": "128", "url": "a128"},
+            ],
+        }
+        bare_picked = YtDlp._pick_invidious_formats(bare, 240, False)
+        self.assertEqual(bare_picked["video"]["url"], "v240")
 
     def test_ffmpeg_location_is_passed_to_ytdlp(self) -> None:
         ytdlp = YtDlp("yt-dlp", ffmpeg="/usr/bin/ffmpeg")

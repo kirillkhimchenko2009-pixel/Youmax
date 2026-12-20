@@ -491,6 +491,14 @@ class YtDlp:
                     "YouTube не отдал данные (%s, %s), пробую дальше",
                     route or "прямое подключение", mode,
                 )
+            if (
+                route is not None and route == self.proxy
+                and isinstance(last, BlockedError)
+                and detect_source(url) == "youtube"
+            ):
+                # WARP уже упёрся в проверку «не бот»: прямой адрес Render
+                # почти наверняка тоже заблокирован — не тратим время.
+                break
         raise last or SourceUnavailable("yt-dlp не смог получить данные.")
 
     # --- резервный путь через Invidious (когда IP хостинга заблокирован) ---
@@ -1205,6 +1213,15 @@ class YtDlp:
                             last = retry_exc
                             for leftover in dest.glob("*"):
                                 leftover.unlink(missing_ok=True)
+            if (
+                route is not None and route == self.proxy
+                and isinstance(last, BlockedError)
+                and detect_source(url) == "youtube"
+            ):
+                # WARP уже упёрся в проверку «не бот»: не тратим время на
+                # прямой адрес Render, сразу идём в Invidious.
+                log.info("WARP-маршрут заблокирован — сразу пробую Invidious")
+                break
         if (
             isinstance(last, SourceUnavailable)
             and not isinstance(last, FinalError)

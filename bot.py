@@ -88,7 +88,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.7-youmax"
+VERSION = "2.1.8-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1625,7 +1625,7 @@ async def run_webhook(settings: Settings) -> None:
             raw_clients = request.query.get("clients") or ""
             cache_key = (
                 probe
-                + (":" + (request.query.get("vid") or "") if probe in ("download", "clients") else "")
+                + (":" + (request.query.get("vid") or "") if probe in ("download", "clients", "inv") else "")
                 + (":" + raw_clients if probe == "clients" else "")
             )
             entry = cache_map.get(cache_key)
@@ -1648,6 +1648,16 @@ async def run_webhook(settings: Settings) -> None:
                         ok=bool(items), count=len(items),
                         titles=[item.title[:50] for item in items[:3]],
                     )
+                elif probe == "inv":
+                    vid = request.query.get("vid") or "pZ5NsG3JB2M"
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                        result.update(ok=False, error="bad vid")
+                    else:
+                        report = await asyncio.wait_for(
+                            ytdlp.invidious_probe(vid), timeout=120,
+                        )
+                        result.update(ok=report.get("meta") == "ok", **report)
+                        result["probe"] = "inv"
                 elif probe == "clients":
                     vid = request.query.get("vid") or "jNQXAC9IVRw"
                     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):

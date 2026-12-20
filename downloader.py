@@ -31,6 +31,39 @@ CLIENT_CANDIDATES = (
 )
 FALLBACK_CLIENTS = ("android", "android_vr")
 
+# Резервный источник для YouTube, когда IP хостинга упёрся в проверку «не бот»
+# для всех клиентов: публичный Invidious API (другой IP) отдаёт метаданные,
+# комментарии и прямые ссылки на потоки. Cookies туда не передаются.
+INVIDIOUS_FALLBACK_BASE = "https://yt.chocolatemoo53.com"
+INVIDIOUS_INSTANCES_URL = "https://api.invidious.io/instances.json?sort_by=health"
+INVIDIOUS_TTL = 1800
+INVIDIOUS_HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+
+_YT_ID_RE = re.compile(
+    r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})"
+)
+
+
+def youtube_id(url: str) -> str | None:
+    """ID ролика YouTube из ссылки (watch, youtu.be, shorts, embed, live)."""
+    match = _YT_ID_RE.search(url or "")
+    if match:
+        return match.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", url or ""):
+        return url
+    return None
+
+
+def _parse_seconds(value: str) -> float:
+    """«1:30» / «2:00» → секунды."""
+    total = 0.0
+    for part in str(value).split(":"):
+        try:
+            total = total * 60 + float(part)
+        except ValueError:
+            return 0.0
+    return total
+
 LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".ogg", ".wav"}
@@ -276,6 +309,9 @@ class YtDlp:
         self._good_route_at: float = 0.0
         # Режим последнего успешного запуска — для диагностики /debug/yt.
         self.last_mode = ""
+        # Адрес Invidious, который сработал последним, и время проверки.
+        self._invidious_base: str | None = None
+        self._invidious_at = 0.0
 
     def _routes(self) -> list[str | None]:
         """Маршруты по порядку: основной прокси, запасные, затем прямой доступ.
@@ -454,9 +490,341 @@ class YtDlp:
                 )
         raise last or SourceUnavailable("yt-dlp не смог получить данные.")
 
+    # --- резервный путь через Invidious (когда IP хостинга заблокирован) ---
+
+    async def _invidious_bases(self) -> list[str]:
+        bases: list[str] = []
+        try:
+            async with httpx.AsyncClient(
+                timeout=6.0, follow_redirects=True, trust_env=False,
+            ) as client:
+                response = await client.get(INVIDIOUS_INSTANCES_URL)
+            if response.status_code == 200:
+                for item in response.json():
+                    if not (
+                        isinstance(item, list) and len(item) >= 2
+                        and isinstance(item[1], dict)
+                    ):
+                        continue
+                    meta = item[1]
+                    uri = meta.get("uri")
+                    if meta.get("api") and meta.get("type") == "https" and uri:
+                        bases.append(str(uri).rstrip("/"))
+        except Exception as exc:  # noqa: BLE001
+            log.info("Список Invidious недоступен: %s", type(exc).__name__)
+        if INVIDIOUS_FALLBACK_BASE not in bases:
+            bases.insert(0, INVIDIOUS_FALLBACK_BASE)
+        return bases
+
+    async def _invidious_get(
+        self, path: str, params: dict[str, str] | None = None,
+    ) -> dict:
+        if self._invidious_base and time.monotonic() - self._invidious_at < INVIDIOUS_TTL:
+            bases = [self._invidious_base]
+        else:
+            bases = await self._invidious_bases()
+        last_error: object = None
+        for base in bases:
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(8.0, read=20.0),
+                    follow_redirects=True, trust_env=False, verify=False,
+                    headers=INVIDIOUS_HEADERS,
+                ) as client:
+                    response = await client.get(base + path, params=params or {})
+                if response.status_code != 200:
+                    last_error = f"HTTP {response.status_code}"
+                    continue
+                data = response.json()
+                if not isinstance(data, dict):
+                    continue
+                if data.get("error"):
+                    last_error = str(data.get("error"))[:200]
+                    continue
+                self._invidious_base = base
+                self._invidious_at = time.monotonic()
+                return data
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
+                continue
+        self._invidious_base = None
+        raise SourceUnavailable("Резервный источник YouTube недоступен.", str(last_error or ""))
+
+    @staticmethod
+    def _invidious_height(item: dict) -> int:
+        label = str(item.get("qualityLabel") or "")
+        match = re.match(r"(\d+)p", label)
+        if match:
+            return int(match.group(1))
+        return int(item.get("height") or 0)
+
+    @classmethod
+    def _invidious_heights(cls, data: dict) -> list[int]:
+        heights: set[int] = set()
+        for item in list(data.get("adaptiveFormats") or []) + list(data.get("formatStreams") or []):
+            value = cls._invidious_height(item)
+            if value and str(item.get("type") or "").startswith("video/"):
+                heights.add(value)
+        return sorted(heights, reverse=True)
+
+    @classmethod
+    def _pick_invidious_formats(
+        cls, data: dict, height: int | None, audio_only: bool,
+    ) -> dict[str, dict]:
+        adaptive = [f for f in (data.get("adaptiveFormats") or []) if f.get("url")]
+        muxed = [f for f in (data.get("formatStreams") or []) if f.get("url")]
+
+        def audio_rank(item: dict) -> tuple:
+            typ = str(item.get("type") or "")
+            return (1 if typ.startswith("audio/mp4") else 0, int(item.get("bitrate") or 0))
+
+        audios = [f for f in adaptive if str(f.get("type") or "").startswith("audio/")]
+        best_audio = max(audios, key=audio_rank) if audios else None
+        if audio_only:
+            return {"audio": best_audio} if best_audio else {}
+
+        def video_rank(item: dict) -> tuple:
+            typ = str(item.get("type") or "")
+            return (
+                cls._invidious_height(item),
+                1 if typ.startswith("video/mp4") else 0,
+                1 if "avc1" in typ else 0,
+                int(item.get("bitrate") or 0),
+            )
+
+        limit = height or 1080
+        videos = [f for f in adaptive if str(f.get("type") or "").startswith("video/")]
+        chosen = [v for v in videos if cls._invidious_height(v) and cls._invidious_height(v) <= limit]
+        if not chosen and videos:
+            chosen = videos  # у части роликов нет меток качества
+        best_video = max(chosen, key=video_rank) if chosen else None
+        if best_video and best_audio:
+            return {"video": best_video, "audio": best_audio}
+        muxed_ok = [f for f in muxed if not cls._invidious_height(f) or cls._invidious_height(f) <= limit] or muxed
+        if muxed_ok:
+            return {"muxed": max(muxed_ok, key=video_rank)}
+        return {}
+
+    async def _invidious_info(self, url: str) -> MediaInfo:
+        video_id = youtube_id(url)
+        if not video_id:
+            raise SourceUnavailable("Не удалось определить ID ролика YouTube.")
+        data = await self._invidious_get(f"/api/v1/videos/{video_id}")
+        if not data.get("title"):
+            raise SourceUnavailable("Резервный источник не отдал метаданные.")
+        thumb: str | None = None
+        area = 0
+        for item in data.get("videoThumbnails") or []:
+            if not isinstance(item, dict) or not item.get("url"):
+                continue
+            item_area = int(item.get("width") or 0) * int(item.get("height") or 0) or 1
+            if item_area >= area:
+                thumb, area = str(item["url"]), item_area
+        if thumb and thumb.startswith("/"):
+            thumb = (self._invidious_base or INVIDIOUS_FALLBACK_BASE).rstrip("/") + thumb
+        return MediaInfo(
+            url=url,
+            title=str(data.get("title") or "Без названия").strip(),
+            uploader=str(data.get("author") or "").strip(),
+            duration=int(data.get("lengthSeconds") or 0),
+            thumbnail=thumb,
+            heights=self._invidious_heights(data),
+            view_count=data.get("viewCount"),
+            is_live=bool(data.get("liveNow")),
+            source="youtube",
+            video_id=str(data.get("videoId") or video_id),
+            webpage_url=f"https://www.youtube.com/watch?v={video_id}",
+            channel_id=str(data.get("authorId") or ""),
+            thumbnail_area=area,
+        )
+
+    async def _fetch_invidious_formats(
+        self,
+        video_id: str,
+        formats: dict[str, dict],
+        dest: Path,
+        *,
+        max_bytes: int,
+        audio_only: bool,
+        progress: Callable[[float], None] | None,
+        section: tuple[str, str] | None,
+    ) -> Path:
+        total_expected = sum(int(f.get("clen") or 0) for f in formats.values())
+        done = 0
+        paths: dict[str, Path] = {}
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(15.0, read=60.0), follow_redirects=True,
+            trust_env=False, headers={"User-Agent": "Mozilla/5.0"},
+        ) as client:
+            for label, fmt in formats.items():
+                suffix = ".m4a" if label == "audio" else ".mp4"
+                path = dest / f"{video_id}-{label}{suffix}"
+                async with client.stream("GET", str(fmt["url"])) as response:
+                    if response.status_code not in (200, 206):
+                        raise SourceUnavailable(f"CDN отклонил поток ({response.status_code}).")
+                    with path.open("wb") as handle:
+                        async for chunk in response.aiter_bytes(256 * 1024):
+                            handle.write(chunk)
+                            done += len(chunk)
+                            if progress and total_expected:
+                                progress(min(99.0, done * 100.0 / total_expected))
+                paths[label] = path
+
+        total_size = sum(item.stat().st_size for item in paths.values())
+        if audio_only and max_bytes and total_size > max_bytes:
+            raise TooLarge(total_size, max_bytes, kind="аудио")
+        out = dest / (f"{video_id}.mp3" if audio_only else f"{video_id}.mp4")
+        ffmpeg = self.ffmpeg
+        if not ffmpeg:
+            single = paths.get("muxed") or (paths.get("audio") if audio_only else None)
+            if single is None:
+                raise SourceUnavailable("Нужен ffmpeg, чтобы склеить видео со звуком.")
+            single.replace(out)
+            return out
+        args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+        if section:
+            start = _parse_seconds(section[0])
+            end = _parse_seconds(section[1])
+            if start:
+                args += ["-ss", str(start)]
+            if end and end > start:
+                args += ["-t", str(end - start)]
+        args += ["-i", str(paths.get("muxed") or paths.get("video") or paths.get("audio"))]
+        if not audio_only and "muxed" not in paths:
+            args += ["-i", str(paths["audio"])]
+        if audio_only:
+            args += ["-vn", "-c:a", "libmp3lame", "-b:a", "128k"]
+        else:
+            args += ["-c", "copy", "-movflags", "+faststart"]
+        args.append(str(out))
+        process = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+            raise SourceUnavailable(
+                "Не удалось склеить видео.", stderr.decode("utf-8", "replace")[-300:],
+            )
+        for path in paths.values():
+            path.unlink(missing_ok=True)
+        if progress:
+            progress(100.0)
+        return out
+
+    async def _invidious_download(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        height: int | None,
+        max_bytes: int,
+        audio_only: bool,
+        progress: Callable[[float], None] | None,
+        section: tuple[str, str] | None,
+    ) -> Path:
+        video_id = youtube_id(url)
+        if not video_id:
+            raise SourceUnavailable("Не удалось определить ID ролика YouTube.")
+        last_exc: Exception | None = None
+        for local in ("false", "true"):
+            try:
+                data = await self._invidious_get(
+                    f"/api/v1/videos/{video_id}", {"local": local},
+                )
+                formats = self._pick_invidious_formats(data, height, audio_only)
+                if not formats:
+                    raise SourceUnavailable("Резервный источник не отдал форматы.")
+                result = await self._fetch_invidious_formats(
+                    video_id, formats, dest, max_bytes=max_bytes,
+                    audio_only=audio_only, progress=progress, section=section,
+                )
+                self.last_mode = "invidious" + ("+proxy" if local == "true" else "")
+                log.info("Скачано %s (режим %s)", result.name, self.last_mode)
+                return result
+            except asyncio.CancelledError:
+                raise
+            except TooLarge:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                log.info("Invidious (%s) не сработал: %s", local, str(exc)[:140])
+                for leftover in dest.glob("*"):
+                    leftover.unlink(missing_ok=True)
+        if isinstance(last_exc, DownloadError):
+            raise last_exc
+        raise SourceUnavailable(
+            "Резервный источник не смог скачать видео.", str(last_exc or ""),
+        )
+
+    async def _invidious_comments(self, video_id: str, limit: int) -> list[dict[str, str]]:
+        data = await self._invidious_get(f"/api/v1/comments/{video_id}", {"sort_by": "top"})
+        result: list[dict[str, str]] = []
+        for item in data.get("comments") or []:
+            text = str(item.get("content") or "").strip()
+            if not text:
+                continue
+            result.append({
+                "author": str(item.get("author") or ""),
+                "text": text,
+                "likes": str(item.get("likeCount") or 0),
+            })
+            if len(result) >= limit:
+                break
+        return result
+
+    async def invidious_probe(self, video_id: str) -> dict:
+        """Диагностика резервного источника: метаданные и доступность потоков."""
+        report: dict[str, object] = {"video_id": video_id}
+        try:
+            data = await self._invidious_get(f"/api/v1/videos/{video_id}", {"local": "false"})
+            report["meta"] = "ok"
+            report["title"] = str(data.get("title") or "")[:60]
+            report["heights"] = self._invidious_heights(data)
+        except Exception as exc:  # noqa: BLE001
+            report["meta"] = f"fail: {str(exc)[:120]}"
+            return report
+        for local in ("false", "true"):
+            try:
+                payload = await self._invidious_get(f"/api/v1/videos/{video_id}", {"local": local})
+            except Exception as exc:  # noqa: BLE001
+                report[f"local_{local}"] = f"json fail: {str(exc)[:90]}"
+                continue
+            formats = self._pick_invidious_formats(payload, 240, False)
+            for label, fmt in formats.items():
+                started = time.monotonic()
+                try:
+                    async with httpx.AsyncClient(
+                        timeout=httpx.Timeout(8.0, read=12.0), follow_redirects=True,
+                        trust_env=False, headers={"User-Agent": "Mozilla/5.0"},
+                    ) as client:
+                        async with client.stream(
+                            "GET", str(fmt["url"]), headers={"Range": "bytes=0-65535"},
+                        ) as response:
+                            chunk = b""
+                            async for part in response.aiter_bytes():
+                                chunk += part
+                                if len(chunk) >= 65536:
+                                    break
+                            report[f"local_{local}_{label}"] = {
+                                "status": response.status_code,
+                                "bytes": len(chunk),
+                                "sec": round(time.monotonic() - started, 2),
+                            }
+                except Exception as exc:  # noqa: BLE001
+                    report[f"local_{local}_{label}"] = f"fail: {type(exc).__name__}"
+        return report
+
     async def probe(self, url: str) -> MediaInfo:
         """Метаданные без скачивания."""
-        stdout = await self._run(url, ["--dump-single-json", "--skip-download", url])
+        try:
+            stdout = await self._run(url, ["--dump-single-json", "--skip-download", url])
+        except BlockedError:
+            if detect_source(url) != "youtube":
+                raise
+            log.info("YouTube заблокировал IP — беру метаданные через Invidious")
+            info = await self._invidious_info(url)
+            self.last_mode = "invidious"
+            return info
         try:
             data = json.loads(stdout.decode("utf-8", "replace"))
         except json.JSONDecodeError as exc:
@@ -628,6 +996,19 @@ class YtDlp:
             stdout = await asyncio.wait_for(self._run(video_url, args), timeout=120)
         except asyncio.TimeoutError:
             raise SourceUnavailable("Комментарии не успели загрузиться.") from None
+        except BlockedError:
+            video_id = youtube_id(video_url)
+            if video_id:
+                try:
+                    items = await asyncio.wait_for(
+                        self._invidious_comments(video_id, limit), timeout=40,
+                    )
+                    if items:
+                        self.last_mode = "invidious"
+                        return items
+                except Exception as exc:  # noqa: BLE001
+                    log.info("Invidious-комментарии не помогли: %s", str(exc)[:120])
+            raise
         try:
             data = json.loads(stdout.decode("utf-8", "replace"))
         except json.JSONDecodeError as exc:
@@ -736,6 +1117,19 @@ class YtDlp:
                     )
                     for leftover in dest.glob("*"):
                         leftover.unlink(missing_ok=True)
+        if isinstance(last, BlockedError) and detect_source(url) == "youtube":
+            log.info("YouTube заблокировал все клиенты — пробую Invidious")
+            try:
+                path = await self._invidious_download(
+                    url, dest, height=height, max_bytes=max_bytes,
+                    audio_only=audio_only, progress=progress, section=section,
+                )
+                log.info("Скачано %s (Invidious)", path.name)
+                return path
+            except TooLarge:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.info("Резервный источник не помог: %s", str(exc)[:150])
         raise last or SourceUnavailable("Не удалось скачать видео.")
 
     async def _download_via(

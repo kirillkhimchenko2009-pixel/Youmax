@@ -68,7 +68,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.1-youmax"
+VERSION = "2.1.2-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1626,7 +1626,10 @@ async def run_webhook(settings: Settings) -> None:
                                 ),
                                 timeout=150,
                             )
-                            result.update(ok=True, size=path.stat().st_size, name=path.name)
+                            result.update(
+                                ok=True, size=path.stat().st_size, name=path.name,
+                                mode=getattr(ytdlp, "last_mode", ""),
+                            )
                         finally:
                             shutil.rmtree(work, ignore_errors=True)
                 else:

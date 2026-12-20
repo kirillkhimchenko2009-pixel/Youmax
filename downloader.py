@@ -21,6 +21,11 @@ from urllib.parse import urlparse
 
 log = logging.getLogger(__name__)
 
+# Клиенты YouTube, которые пробуем анонимно, если клиенты по умолчанию
+# упёрлись в «Sign in to confirm you're not a bot». Клиенты из списка
+# по документации yt-dlp не требуют PO-token для видео (или требуют реже).
+FALLBACK_CLIENTS = ("android_vr", "web_embedded", "tv")
+
 LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".ogg", ".wav"}
@@ -256,6 +261,8 @@ class YtDlp:
         # Маршрут, который сработал последним, и время его «поверки».
         self._good_route: str | None = None
         self._good_route_at: float = 0.0
+        # Режим последнего успешного запуска — для диагностики /debug/yt.
+        self.last_mode = ""
 
     def _routes(self) -> list[str | None]:
         """Маршруты по порядку: основной прокси, запасные, затем прямой доступ.
@@ -310,21 +317,31 @@ class YtDlp:
             except OSError:
                 pass
 
-    def _cookie_modes(self) -> list[bool]:
-        """Режимы cookies по порядку: сначала без них, затем с ними.
+    def _attempts(self) -> list[tuple[bool, str | None]]:
+        """Порядок попыток: (использовать cookies, player_client).
 
-        На IP хостингов (Render) анонимные запросы yt-dlp проходят стабильнее:
-        cookies из браузера быстро протухают, и YouTube отвечает «Sign in to
-        confirm you're not a bot» уже из-за невалидной сессии. Поэтому cookies —
-        только запасной вариант, когда анонимный запрос упёрся в проверку.
+        Сначала анонимно клиентами yt-dlp по умолчанию. Если YouTube отвечает
+        «Sign in to confirm you're not a bot» — пробуем анонимно другие
+        клиенты (android_vr, web_embedded, tv), и только потом cookies.
+        На IP хостингов анонимные запросы стабильнее: cookies из браузера
+        быстро протухают и сами провоцируют проверку.
         """
+        attempts: list[tuple[bool, str | None]] = [(False, None)]
+        attempts += [(False, client) for client in FALLBACK_CLIENTS]
         if self.cookies or self.cookies_from_browser:
-            return [False, True]
-        return [False]
+            attempts.append((True, None))
+        return attempts
+
+    @staticmethod
+    def _mode_name(use_cookies: bool, player_client: str | None) -> str:
+        if use_cookies:
+            return "cookies" + (f"+{player_client}" if player_client else "")
+        return "anonymous" + (f"+{player_client}" if player_client else "")
 
     def _base_args(
         self, *, no_playlist: bool = True, proxy: str | None = None,
         cookies: str | None = None, use_cookies: bool = True,
+        player_client: str | None = None,
     ) -> list[str]:
         """Общие аргументы CLI.
 
@@ -333,7 +350,8 @@ class YtDlp:
         плейлист и отдаёт пустую выдачу.
 
         use_cookies=False — принудительно анонимный запуск (без файла cookies
-        и без cookies из браузера).
+        и без cookies из браузера). player_client — конкретный клиент YouTube
+        для запасной попытки.
         """
         args = [
             self.binary,
@@ -349,7 +367,8 @@ class YtDlp:
             # «Sign in to confirm you're not a bot». API-запросы (initial
             # data + player) при этом работают, поэтому не тянем webpage.
             "--extractor-args",
-            "youtube:player_skip=webpage",
+            "youtube:player_skip=webpage"
+            + (f";player_client={player_client}" if player_client else ""),
         ]
         if no_playlist:
             args.append("--no-playlist")
@@ -378,16 +397,16 @@ class YtDlp:
         содержательную.
         """
         last: DownloadError | None = None
-        modes = self._cookie_modes()
         for route in self._routes():
-            for use_cookies in modes:
+            for use_cookies, player_client in self._attempts():
                 cookie_copy = self._cookie_copy() if use_cookies else None
+                mode = self._mode_name(use_cookies, player_client)
                 try:
                     args = [
                         *self._base_args(
                             no_playlist=no_playlist, proxy=route,
                             cookies=str(cookie_copy) if cookie_copy else None,
-                            use_cookies=use_cookies,
+                            use_cookies=use_cookies, player_client=player_client,
                         ),
                         *extra,
                     ]
@@ -400,6 +419,7 @@ class YtDlp:
                 finally:
                     self._drop_cookie_copy(cookie_copy)
                 if process.returncode == 0:
+                    self.last_mode = mode
                     if route != self._good_route:
                         log.info("Маршрут yt-dlp: %s", route or "прямое подключение")
                         self._good_route = route
@@ -407,16 +427,14 @@ class YtDlp:
                     return stdout
                 last = self._error(stderr.decode("utf-8", "replace"))
                 if isinstance(last, NetworkError):
-                    # Сеть не работает на этом маршруте — cookies не помогут,
-                    # сразу переходим к следующему адресу.
+                    # Сеть не работает на этом маршруте — другие режимы
+                    # не помогут, сразу переходим к следующему адресу.
                     break
                 if isinstance(last, BlockedError):
-                    # Анонимный запрос упёрся в проверку — пробуем тот же
-                    # маршрут с cookies; если и это не помогло, идём дальше.
+                    # Проверка «не бот» — пробуем следующий клиент/режим.
                     log.info(
-                        "YouTube просит вход (%s), пробую %s",
-                        route or "прямое подключение",
-                        "с cookies" if not use_cookies else "следующий маршрут",
+                        "YouTube просит вход (%s, %s), пробую дальше",
+                        route or "прямое подключение", mode,
                     )
                     continue
                 # Приватное видео и прочие окончательные ошибки не повторяем.
@@ -621,21 +639,22 @@ class YtDlp:
         dest.mkdir(parents=True, exist_ok=True)
         last: DownloadError | None = None
         for route in self._routes():
-            for use_cookies in self._cookie_modes():
+            for use_cookies, player_client in self._attempts():
+                mode = self._mode_name(use_cookies, player_client)
                 try:
                     return await self._download_via(
                         url, dest, route,
                         height=height, max_bytes=max_bytes, audio_only=audio_only,
                         progress=progress, section=section, use_cookies=use_cookies,
+                        player_client=player_client, mode=mode,
                     )
                 except BlockedError as exc:
-                    # Проверка «не бот»: сначала пробуем cookies на этом же
-                    # маршруте, затем следующий адрес.
+                    # Проверка «не бот»: пробуем другой клиент/cookies на этом
+                    # же маршруте, затем следующий адрес.
                     last = exc
                     log.info(
                         "Маршрут %s заблокирован (%s), пробую дальше",
-                        route or "прямое подключение",
-                        "без cookies" if not use_cookies else "с cookies",
+                        route or "прямое подключение", mode,
                     )
                     for leftover in dest.glob("*"):
                         leftover.unlink(missing_ok=True)
@@ -653,6 +672,8 @@ class YtDlp:
         progress: Callable[[float], None] | None,
         section: tuple[str, str] | None = None,
         use_cookies: bool = True,
+        player_client: str | None = None,
+        mode: str = "",
     ) -> Path:
         cookie_copy = self._cookie_copy() if use_cookies else None
         process = None
@@ -661,7 +682,7 @@ class YtDlp:
                 *self._base_args(
                     proxy=route,
                     cookies=str(cookie_copy) if cookie_copy else None,
-                    use_cookies=use_cookies,
+                    use_cookies=use_cookies, player_client=player_client,
                 ),
                 "--newline",
                 "--no-part",
@@ -724,7 +745,8 @@ class YtDlp:
                 raise TooLarge(size, max_bytes, kind="аудио")
             # Видео сверх лимита не ошибка: бот отправит его обычным файлом.
             log.info("Видео больше лимита (%s > %s) — отправим файлом", human_size(size), human_size(max_bytes))
-        log.info("Скачано %s (%s)", path.name, human_size(size))
+        self.last_mode = mode or self._mode_name(use_cookies, player_client)
+        log.info("Скачано %s (%s), режим %s", path.name, human_size(size), self.last_mode)
         return path
 
     def _error(self, output: str) -> DownloadError:
@@ -750,10 +772,10 @@ class YtDlp:
             )
         if "sign in to confirm" in text or "not a bot" in text or "cookies" in text and "confirm" in text:
             return BlockedError(
-                "YouTube просит войти в аккаунт. Лечение: экспортируйте cookies.txt "
-                "из своего браузера (расширение «Get cookies.txt LOCALLY» на открытой "
-                "странице youtube.com), закодируйте в base64 и добавьте на хостинге "
-                "переменную COOKIES_BASE64. Подробно — в README.",
+                "YouTube просит войти в аккаунт (проверка «вы не робот» для серверного IP). "
+                "Бот уже попробовал анонимные клиенты и cookies; если ошибка повторяется, "
+                "обновите cookies (COOKIES_BASE64) или укажите прокси YTDLP_PROXY. "
+                "Подробно — в README.",
                 output,
             )
         if "requested format is not available" in text:

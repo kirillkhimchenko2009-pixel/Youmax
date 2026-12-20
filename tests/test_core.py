@@ -32,6 +32,7 @@ from bot import (
 )
 from catalog import Catalog
 from downloader import (
+    FALLBACK_CLIENTS,
     DownloadError,
     MediaInfo,
     SourceUnavailable,
@@ -194,9 +195,13 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 out = await ytdlp._run("https://example.com", ["--dump-single-json"])
 
             self.assertEqual(out, b"{}")
-            # Первая попытка — без cookies, вторая — с временной копией.
-            self.assertEqual(len(calls), 2)
-            self.assertNotIn("--cookies", calls[0])
+            # Сначала анонимные клиенты (по умолчанию и запасные), затем cookies
+            # с временной копией.
+            self.assertEqual(len(calls), len(FALLBACK_CLIENTS) + 2)
+            for call in calls[:-1]:
+                self.assertNotIn("--cookies", call)
+                self.assertNotIn("--cookies-from-browser", call)
+            self.assertNotIn("player_client", calls[0][calls[0].index("--extractor-args") + 1])
             self.assertNotEqual(captured["cookie_arg"], str(master))
             self.assertTrue(Path(captured["cookie_arg"]).name.startswith("youmax-cookies-"))
             # Исходный файл не тронут, временная копия удалена после запуска.
@@ -237,9 +242,11 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         from downloader import BlockedError
 
         attempts: list[bool] = []
+        clients: list[str | None] = []
 
         async def fake_download_via(url, dest, route, **kwargs):
             attempts.append(kwargs["use_cookies"])
+            clients.append(kwargs["player_client"])
             if not kwargs["use_cookies"]:
                 raise BlockedError("Sign in to confirm you're not a bot")
             return dest / "ok.mp4"
@@ -250,7 +257,8 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(ytdlp, "_download_via", side_effect=fake_download_via):
                 path = await ytdlp.download("https://example.com", dest, max_bytes=1024)
         self.assertEqual(path, dest / "ok.mp4")
-        self.assertEqual(attempts, [False, True])
+        self.assertEqual(clients, [None, *FALLBACK_CLIENTS, None])
+        self.assertEqual(attempts, [False] * (len(FALLBACK_CLIENTS) + 1) + [True])
 
     async def test_cookie_copy_keeps_cookies_unchanged(self) -> None:
         import tempfile

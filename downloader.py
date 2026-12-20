@@ -526,7 +526,9 @@ class YtDlp:
             log.info("Список Invidious недоступен: %s: %s", type(exc).__name__, str(exc)[:160])
         if not bases:
             bases.append(INVIDIOUS_FALLBACK_BASE)
-        return bases
+        # Список отсортирован по health; проверять все инстансы подряд
+        # слишком долго, первые несколько — заведомо достаточный запас.
+        return bases[:8]
 
     async def _invidious_get(
         self, path: str, params: dict[str, str] | None = None,
@@ -536,10 +538,10 @@ class YtDlp:
         else:
             bases = await self._invidious_bases()
         last_error: object = None
-        for base in bases:
+        for base in bases[:6]:
             try:
                 async with httpx.AsyncClient(
-                    timeout=httpx.Timeout(8.0, read=20.0),
+                    timeout=httpx.Timeout(6.0, read=12.0),
                     follow_redirects=True, trust_env=False, verify=False,
                     headers=INVIDIOUS_HEADERS, proxy=self.proxy,
                 ) as client:
@@ -677,11 +679,10 @@ class YtDlp:
         total_expected = sum(int(f.get("clen") or 0) for f in formats.values())
         completed = 0
         paths: dict[str, Path] = {}
-        # Сначала пробуем CDN напрямую (обычно быстрее и не жжёт WARP),
-        # затем через WARP-прокси, если прямой путь закрыт.
-        proxies: list[str | None] = [None]
-        if self.proxy:
-            proxies.append(self.proxy)
+        # Через WARP-прокси надёжнее (инстансы Invidious с IP Render часто
+        # недоступны напрямую); прямой путь — только запасной.
+        proxies: list[str | None] = [self.proxy] if self.proxy else []
+        proxies.append(None)
         for label, fmt in formats.items():
             suffix = ".m4a" if label == "audio" else ".mp4"
             path = dest / f"{video_id}-{label}{suffix}"
@@ -795,7 +796,9 @@ class YtDlp:
         if not video_id:
             raise SourceUnavailable("Не удалось определить ID ролика YouTube.")
         last_exc: Exception | None = None
-        for local in ("false", "true"):
+        # local=true отдаёт потоки через сам инстанс — только они стабильно
+        # качаются с чужих IP; local=false (ссылки на googlevideo) часто 403.
+        for local in ("true", "false"):
             try:
                 data = await self._invidious_get(
                     f"/api/v1/videos/{video_id}", {"local": local},

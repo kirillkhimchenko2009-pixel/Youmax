@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -42,6 +43,24 @@ from store import Store, default_db_path
 from catalog import CATEGORY_TITLES, Catalog
 
 log = logging.getLogger("maxbot")
+
+# Последние действия с YouTube (до 12 записей) — только для диагностики
+# /debug/yt?probe=recent: видно, что именно прислал пользователь и на чём
+# упал yt-dlp. Секреты сюда не попадают.
+RECENT: deque[dict[str, object]] = deque(maxlen=12)
+
+
+def record_event(kind: str, url: str = "", exc: BaseException | None = None, **extra: object) -> None:
+    entry: dict[str, object] = {
+        "at": time.strftime("%H:%M:%S"),
+        "kind": kind,
+        "url": str(url)[:160],
+    }
+    if exc is not None:
+        entry["error"] = f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)}"[:300]
+        entry["details"] = str(getattr(exc, "details", "") or "")[-600:]
+    entry.update(extra)
+    RECENT.append(entry)
 
 TEXT_LIMIT = 4000
 SESSION_TTL = 3 * 3600
@@ -68,7 +87,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.6-youmax"
+VERSION = "2.1.7-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -715,6 +734,7 @@ class VideoBot:
     # --- карточка видео ----------------------------------------------------
 
     async def _show_card(self, target: dict[str, int], link: str) -> None:
+        record_event("link", link)
         try:
             info = await asyncio.wait_for(self._ytdlp.probe(link), timeout=120)
         except asyncio.TimeoutError:
@@ -728,8 +748,10 @@ class VideoBot:
             # Приватное, удалённое, гео-заблокированное видео и т.п.: метаданных
             # нет, но ссылку показать можно — пользователь откроет её сам.
             log.info("Не удалось получить метаданные: %s", exc.details or exc)
+            record_event("probe-fail", link, exc)
             await self._send_unavailable(target, link, exc.user_message)
             return
+        record_event("probe-ok", link, mode=getattr(self._ytdlp, "last_mode", ""))
         if info.video_id and info.title:
             self._titles[info.video_id] = info.title
         session = self._new_session(link, info)
@@ -825,6 +847,10 @@ class VideoBot:
                     height=height, audio=audio, section=section,
                 )
             size = path.stat().st_size
+            record_event(
+                "download-ok", session.url, size=size,
+                mode=getattr(self._ytdlp, "last_mode", ""), height=height, audio=audio,
+            )
             too_big = not audio and size > self._settings.max_video_mb * 1024 * 1024
             kind = "audio" if audio else ("file" if too_big else "video")
             await self._safe_render(
@@ -850,6 +876,11 @@ class VideoBot:
             )
         except DownloadError as exc:
             log.info("Ошибка скачивания: %s", exc.details or exc)
+            record_event(
+                "download-fail", session.url, exc,
+                height=height, audio=audio,
+                mode=getattr(self._ytdlp, "last_mode", ""),
+            )
             await self._safe_render(
                 target, message_id, f"❌ {html.escape(exc.user_message)}",
                 keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
@@ -1224,6 +1255,7 @@ class VideoBot:
         try:
             items = await self._catalog.comments(f"https://www.youtube.com/watch?v={video_id}")
         except DownloadError as exc:
+            record_event("comments-fail", session.url, exc)
             await self._api.send_message(**target, text=f"💬 {html.escape(exc.user_message)}")
             return
         if not items:
@@ -1581,6 +1613,8 @@ async def run_webhook(settings: Settings) -> None:
             "proxy_pool_len": len(getattr(ytdlp, "proxy_pool", ()) or ()),
         }
         probe = request.query.get("probe") or ""
+        if probe == "recent":
+            return web.json_response({**info, "probe": "recent", "events": list(RECENT)})
         if probe:
             # Точечные пробы проблемных операций: ?probe=comments|shorts|download.
             cache_map = getattr(debug_yt, "_probe_cache", None)

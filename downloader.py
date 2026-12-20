@@ -530,6 +530,35 @@ class YtDlp:
         # слишком долго, первые несколько — заведомо достаточный запас.
         return bases[:8]
 
+    async def _invidious_fetch_from(
+        self, base: str, path: str, params: dict[str, str] | None = None,
+    ) -> dict:
+        """Запрос к одному конкретному инстансу Invidious (без перебора)."""
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(5.0, read=10.0),
+                follow_redirects=True, trust_env=False, verify=False,
+                headers=INVIDIOUS_HEADERS, proxy=self.proxy,
+            ) as client:
+                response = await client.get(base + path, params=params or {})
+        except Exception as exc:  # noqa: BLE001
+            raise SourceUnavailable(
+                "Инстанс Invidious недоступен.",
+                f"{type(exc).__name__}: {str(exc)[:100]}",
+            )
+        if response.status_code != 200:
+            raise SourceUnavailable(f"Инстанс Invidious ответил HTTP {response.status_code}.")
+        try:
+            data = response.json()
+        except ValueError:
+            raise SourceUnavailable("Инстанс Invidious вернул не JSON.")
+        if not isinstance(data, dict) or data.get("error"):
+            raise SourceUnavailable(
+                "Инстанс Invidious вернул ошибку.",
+                str((data or {}).get("error") if isinstance(data, dict) else "")[:150],
+            )
+        return data
+
     async def _invidious_get(
         self, path: str, params: dict[str, str] | None = None,
     ) -> dict:
@@ -679,10 +708,9 @@ class YtDlp:
         total_expected = sum(int(f.get("clen") or 0) for f in formats.values())
         completed = 0
         paths: dict[str, Path] = {}
-        # Через WARP-прокси надёжнее (инстансы Invidious с IP Render часто
-        # недоступны напрямую); прямой путь — только запасной.
-        proxies: list[str | None] = [self.proxy] if self.proxy else []
-        proxies.append(None)
+        # Потоки local=true живут на самом инстансе, а с Render он доступен
+        # только через WARP-прокси; прямой адрес — запасной (если прокси нет).
+        proxies: list[str | None] = [self.proxy] if self.proxy else [None]
         for label, fmt in formats.items():
             suffix = ".m4a" if label == "audio" else ".mp4"
             path = dest / f"{video_id}-{label}{suffix}"
@@ -691,7 +719,7 @@ class YtDlp:
                 written = 0
                 try:
                     async with httpx.AsyncClient(
-                        timeout=httpx.Timeout(15.0, read=30.0), follow_redirects=True,
+                        timeout=httpx.Timeout(10.0, read=15.0), follow_redirects=True,
                         trust_env=False, headers={"User-Agent": "Mozilla/5.0"},
                         proxy=proxy,
                     ) as client:
@@ -796,12 +824,24 @@ class YtDlp:
         if not video_id:
             raise SourceUnavailable("Не удалось определить ID ролика YouTube.")
         last_exc: Exception | None = None
+        errors: list[str] = []
+        bases = await self._invidious_bases()
+        ordered: list[str] = []
+        if self._invidious_base and time.monotonic() - self._invidious_at < INVIDIOUS_TTL:
+            ordered.append(self._invidious_base)
+        for base in [*bases, INVIDIOUS_FALLBACK_BASE]:
+            if base not in ordered:
+                ordered.append(base)
         # local=true отдаёт потоки через сам инстанс — только они стабильно
         # качаются с чужих IP; local=false (ссылки на googlevideo) часто 403.
-        for local in ("true", "false"):
+        started = time.monotonic()
+        for base in ordered[:6]:
+            if time.monotonic() - started > 95:
+                errors.append("таймаут перебора инстансов")
+                break
             try:
-                data = await self._invidious_get(
-                    f"/api/v1/videos/{video_id}", {"local": local},
+                data = await self._invidious_fetch_from(
+                    base, f"/api/v1/videos/{video_id}", {"local": "true"},
                 )
                 formats = self._pick_invidious_formats(data, height, audio_only)
                 if not formats:
@@ -810,8 +850,10 @@ class YtDlp:
                     video_id, formats, dest, max_bytes=max_bytes,
                     audio_only=audio_only, progress=progress, section=section,
                 )
-                self.last_mode = "invidious" + ("+proxy" if local == "true" else "")
-                log.info("Скачано %s (режим %s)", result.name, self.last_mode)
+                self._invidious_base = base
+                self._invidious_at = time.monotonic()
+                self.last_mode = "invidious+proxy"
+                log.info("Скачано %s (режим %s, %s)", result.name, self.last_mode, base)
                 return result
             except asyncio.CancelledError:
                 raise
@@ -821,13 +863,16 @@ class YtDlp:
                 raise
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
-                log.info("Invidious (%s) не сработал: %s", local, str(exc)[:140])
+                detail = str(getattr(exc, "details", "") or getattr(exc, "user_message", exc))
+                errors.append(f"{base.split('//', 1)[-1]}: {detail[:90]}")
+                log.info("Invidious (%s) не сработал: %s", base, detail[:140])
                 for leftover in dest.glob("*"):
                     leftover.unlink(missing_ok=True)
-        if isinstance(last_exc, DownloadError):
+        if isinstance(last_exc, TooLarge):
             raise last_exc
         raise SourceUnavailable(
-            "Резервный источник не смог скачать видео.", str(last_exc or ""),
+            "Резервный источник не смог скачать видео.",
+            "; ".join(errors[:5])[:500] or "нет доступных инстансов",
         )
 
     async def _invidious_comments(self, video_id: str, limit: int) -> list[dict[str, str]]:
@@ -852,6 +897,7 @@ class YtDlp:
         try:
             data = await self._invidious_get(f"/api/v1/videos/{video_id}", {"local": "false"})
             report["meta"] = "ok"
+            report["base"] = self._invidious_base or ""
             report["title"] = str(data.get("title") or "")[:60]
             report["heights"] = self._invidious_heights(data)
         except Exception as exc:  # noqa: BLE001

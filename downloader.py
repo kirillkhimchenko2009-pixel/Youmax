@@ -32,11 +32,6 @@ FREE_PROXY_SOURCES = (
 )
 FREE_PROXY_TTL = 600
 
-# Клиенты YouTube, которые пробуем анонимно, если клиенты по умолчанию
-# упёрлись в «Sign in to confirm you're not a bot». Клиенты из списка
-# по документации yt-dlp не требуют PO-token для видео (или требуют реже).
-FALLBACK_CLIENTS = ("android_vr", "web_embedded", "tv")
-
 LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".ogg", ".wav"}
@@ -354,14 +349,12 @@ class YtDlp:
     def _attempts(self) -> list[tuple[bool, str | None]]:
         """Порядок попыток: (использовать cookies, player_client).
 
-        Сначала анонимно клиентами yt-dlp по умолчанию. Если YouTube отвечает
-        «Sign in to confirm you're not a bot» — пробуем анонимно другие
-        клиенты (android_vr, web_embedded, tv), и только потом cookies.
-        На IP хостингов анонимные запросы стабильнее: cookies из браузера
-        быстро протухают и сами провоцируют проверку.
+        Сначала анонимно, затем (если настроены) cookies. Публичные прокси
+        подключаются отдельным этапом после этого, когда YouTube отвечает
+        «Sign in to confirm you're not a bot». На IP хостингов анонимные
+        запросы стабильнее: cookies из браузера быстро протухают.
         """
         attempts: list[tuple[bool, str | None]] = [(False, None)]
-        attempts += [(False, client) for client in FALLBACK_CLIENTS]
         if self.cookies or self.cookies_from_browser:
             attempts.append((True, None))
         return attempts
@@ -380,7 +373,7 @@ class YtDlp:
         candidates: list[str] = []
         try:
             async with httpx.AsyncClient(
-                timeout=8.0, follow_redirects=True, trust_env=False,
+                timeout=6.0, follow_redirects=True, trust_env=False,
             ) as client:
                 responses = await asyncio.gather(
                     *(client.get(url) for url in FREE_PROXY_SOURCES),
@@ -395,15 +388,15 @@ class YtDlp:
         candidates = list(dict.fromkeys(candidates))
         random.shuffle(candidates)
         working: list[str] = []
-        for start in range(0, min(len(candidates), 240), 80):
-            batch = candidates[start:start + 80]
-            semaphore = asyncio.Semaphore(40)
+        for start in range(0, min(len(candidates), 120), 60):
+            batch = candidates[start:start + 60]
+            semaphore = asyncio.Semaphore(30)
 
             async def check(address: str) -> str | None:
                 async with semaphore:
                     try:
                         async with httpx.AsyncClient(
-                            proxy=_proxy_url(address), timeout=4.0,
+                            proxy=_proxy_url(address), timeout=3.0,
                             trust_env=False, follow_redirects=False,
                         ) as client:
                             response = await client.get(
@@ -417,9 +410,9 @@ class YtDlp:
 
             found = await asyncio.gather(*(check(item) for item in batch))
             working.extend(item for item in found if item)
-            if len(working) >= 3:
+            if len(working) >= 2:
                 break
-        self._free_proxy_cache = working[:5]
+        self._free_proxy_cache = working[:3]
         if self._free_proxy_cache:
             log.info("Найдено публичных прокси для YouTube: %d", len(self._free_proxy_cache))
         return list(self._free_proxy_cache)
@@ -434,6 +427,7 @@ class YtDlp:
         self, *, no_playlist: bool = True, proxy: str | None = None,
         cookies: str | None = None, use_cookies: bool = True,
         player_client: str | None = None,
+        socket_timeout: int | None = None, retries: int | None = None,
     ) -> list[str]:
         """Общие аргументы CLI.
 
@@ -451,9 +445,9 @@ class YtDlp:
             "--no-color",
             "--no-warnings",
             "--socket-timeout",
-            str(self.socket_timeout),
+            str(socket_timeout if socket_timeout is not None else self.socket_timeout),
             "--retries",
-            "3",
+            str(retries if retries is not None else 3),
             # На Render IP YouTube отвечает 429 на HTML-страницу watch,
             # после чего cookies считаются невалидными и включается
             # «Sign in to confirm you're not a bot». API-запросы (initial
@@ -537,7 +531,8 @@ class YtDlp:
             for address in await self._free_proxies():
                 args = [
                     *self._base_args(
-                        no_playlist=no_playlist, proxy=_proxy_url(address), use_cookies=False,
+                        no_playlist=no_playlist, proxy=_proxy_url(address),
+                        use_cookies=False, socket_timeout=8, retries=0,
                     ),
                     *extra,
                 ]
@@ -547,7 +542,17 @@ class YtDlp:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
-                    stdout, stderr = await process.communicate()
+                    stdout, stderr = await asyncio.wait_for(
+                        process.communicate(), timeout=22,
+                    )
+                except asyncio.TimeoutError:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.communicate()
+                    last = BlockedError("Публичный прокси не ответил вовремя")
+                    continue
                 except OSError:
                     continue
                 if process.returncode == 0:
@@ -783,14 +788,21 @@ class YtDlp:
         if isinstance(last, BlockedError):
             for address in await self._free_proxies():
                 try:
-                    return await self._download_via(
-                        url, dest, _proxy_url(address),
-                        height=height, max_bytes=max_bytes, audio_only=audio_only,
-                        progress=progress, section=section, use_cookies=False,
-                        mode="anonymous+free-proxy",
+                    return await asyncio.wait_for(
+                        self._download_via(
+                            url, dest, _proxy_url(address),
+                            height=height, max_bytes=max_bytes, audio_only=audio_only,
+                            progress=progress, section=section, use_cookies=False,
+                            mode="anonymous+free-proxy",
+                            socket_timeout=8, retries=0,
+                        ),
+                        timeout=30,
                     )
-                except (BlockedError, NetworkError) as exc:
-                    last = exc
+                except (BlockedError, NetworkError, asyncio.TimeoutError) as exc:
+                    last = (
+                        exc if isinstance(exc, DownloadError)
+                        else BlockedError("Публичный прокси не успел скачать файл")
+                    )
                     log.info(
                         "Публичный прокси %s не подошёл: %s", address, type(exc).__name__,
                     )
@@ -812,6 +824,8 @@ class YtDlp:
         use_cookies: bool = True,
         player_client: str | None = None,
         mode: str = "",
+        socket_timeout: int | None = None,
+        retries: int | None = None,
     ) -> Path:
         cookie_copy = self._cookie_copy() if use_cookies else None
         process = None
@@ -821,6 +835,7 @@ class YtDlp:
                     proxy=route,
                     cookies=str(cookie_copy) if cookie_copy else None,
                     use_cookies=use_cookies, player_client=player_client,
+                    socket_timeout=socket_timeout, retries=retries,
                 ),
                 "--newline",
                 "--no-part",

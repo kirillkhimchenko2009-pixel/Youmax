@@ -154,6 +154,27 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         extractor = args[args.index("--extractor-args") + 1]
         self.assertIn("player_skip=webpage", extractor)
 
+    def test_youtube_id_and_invidious_format_pick(self) -> None:
+        from downloader import YtDlp, youtube_id
+
+        self.assertEqual(youtube_id("https://www.youtube.com/watch?v=pZ5NsG3JB2M"), "pZ5NsG3JB2M")
+        self.assertEqual(youtube_id("https://youtu.be/pZ5NsG3JB2M?t=12"), "pZ5NsG3JB2M")
+        self.assertEqual(youtube_id("https://www.youtube.com/shorts/abcdefghijk"), "abcdefghijk")
+        self.assertIsNone(youtube_id("https://vk.com/video1_2"))
+        data = {
+            "adaptiveFormats": [
+                {"type": 'video/mp4; codecs="avc1.4D401E"', "qualityLabel": "360p", "bitrate": "300", "url": "v360"},
+                {"type": 'video/mp4; codecs="avc1.640028"', "qualityLabel": "1080p", "bitrate": "2000", "url": "v1080"},
+                {"type": 'audio/mp4; codecs="mp4a.40.2"', "bitrate": "128", "url": "a128"},
+                {"type": 'audio/webm; codecs="opus"', "bitrate": "160", "url": "a160"},
+            ],
+        }
+        picked = YtDlp._pick_invidious_formats(data, 720, False)
+        self.assertEqual(picked["video"]["url"], "v360")
+        self.assertEqual(picked["audio"]["url"], "a128")
+        only_audio = YtDlp._pick_invidious_formats(data, None, True)
+        self.assertEqual(only_audio["audio"]["url"], "a128")
+
     def test_ffmpeg_location_is_passed_to_ytdlp(self) -> None:
         ytdlp = YtDlp("yt-dlp", ffmpeg="/usr/bin/ffmpeg")
         args = ytdlp._base_args()

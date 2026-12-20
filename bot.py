@@ -1704,6 +1704,36 @@ async def run_webhook(settings: Settings) -> None:
                             working=[i["client"] for i in report if i["ok"]],
                             clients=report,
                         )
+                elif probe == "invdl":
+                    vid = request.query.get("vid") or "pZ5NsG3JB2M"
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                        result.update(ok=False, error="bad vid")
+                    else:
+                        work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
+                        work.mkdir(parents=True, exist_ok=True)
+                        try:
+                            path = await asyncio.wait_for(
+                                ytdlp._invidious_download(
+                                    f"https://www.youtube.com/watch?v={vid}",
+                                    work, height=240,
+                                    max_bytes=50 * 1024 * 1024,
+                                    audio_only=False, progress=None, section=None,
+                                ),
+                                timeout=140,
+                            )
+                            result.update(
+                                ok=True, size=path.stat().st_size, name=path.name,
+                                mode=getattr(ytdlp, "last_mode", ""),
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            result.update(
+                                ok=False,
+                                error=f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)}",
+                                details=str(getattr(exc, "details", "") or "")[-600:],
+                                fallback_error=getattr(ytdlp, "last_fallback_error", ""),
+                            )
+                        finally:
+                            shutil.rmtree(work, ignore_errors=True)
                 elif probe == "download":
                     vid = request.query.get("vid") or "dQw4w9WgXcQ"
                     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):

@@ -305,6 +305,7 @@ class YtDlp:
         self.ffmpeg = find_ffmpeg() if ffmpeg is None else ffmpeg
         # Функция video_id -> название: нужна, чтобы найти похожие, когда
         # YouTube не отдаёт микс. Ставит bot.py при создании клиента.
+        self.last_fallback_error = ""
         self.search_fallback: Callable[[str], str | None] | None = None
         # Маршрут, который сработал последним, и время его «поверки».
         self._good_route: str | None = None
@@ -1158,6 +1159,10 @@ class YtDlp:
             except TooLarge:
                 raise
             except Exception as exc:  # noqa: BLE001
+                self.last_fallback_error = (
+                    f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)} "
+                    f"| {getattr(exc, 'details', '') or str(exc)}"
+                )[:600]
                 log.info("Резервный источник не помог: %s", str(exc)[:150])
         raise last or SourceUnavailable("Не удалось скачать видео.")
 

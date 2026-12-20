@@ -499,6 +499,7 @@ class YtDlp:
         try:
             async with httpx.AsyncClient(
                 timeout=6.0, follow_redirects=True, trust_env=False,
+                proxy=self.proxy,
             ) as client:
                 response = await client.get(INVIDIOUS_INSTANCES_URL)
             if response.status_code == 200:
@@ -531,7 +532,7 @@ class YtDlp:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(8.0, read=20.0),
                     follow_redirects=True, trust_env=False, verify=False,
-                    headers=INVIDIOUS_HEADERS,
+                    headers=INVIDIOUS_HEADERS, proxy=self.proxy,
                 ) as client:
                     response = await client.get(base + path, params=params or {})
                 if response.status_code != 200:
@@ -657,6 +658,7 @@ class YtDlp:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(15.0, read=60.0), follow_redirects=True,
             trust_env=False, headers={"User-Agent": "Mozilla/5.0"},
+            proxy=self.proxy,
         ) as client:
             for label, fmt in formats.items():
                 suffix = ".m4a" if label == "audio" else ".mp4"
@@ -800,6 +802,7 @@ class YtDlp:
                     async with httpx.AsyncClient(
                         timeout=httpx.Timeout(8.0, read=12.0), follow_redirects=True,
                         trust_env=False, headers={"User-Agent": "Mozilla/5.0"},
+                        proxy=self.proxy,
                     ) as client:
                         async with client.stream(
                             "GET", str(fmt["url"]), headers={"Range": "bytes=0-65535"},

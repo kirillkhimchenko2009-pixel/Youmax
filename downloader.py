@@ -10,7 +10,6 @@ import asyncio
 import json
 import logging
 import os
-import random
 import re
 import shutil
 import tempfile
@@ -20,24 +19,17 @@ from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import urlparse
 
-import httpx
-
 log = logging.getLogger(__name__)
 
-# Публичные списки HTTP-прокси (CDN jsDelivr, доступен с Render). Используются
-# только как последний шанс, когда IP хостинга YouTube закрыл проверкой «не бот».
-FREE_PROXY_SOURCES = (
-    "https://cdn.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/http.txt",
-    "https://cdn.jsdelivr.net/gh/monosans/proxy-list@main/proxies/http.txt",
-)
-FREE_PROXY_TTL = 600
-
-# Player-клиенты YouTube для диагностики и подбора рабочего варианта с IP
-# хостинга: часть из них не требует PO-token, часть — требует.
+# Player-клиенты YouTube для диагностики и запасных попыток.
+# На IP Render клиенты по умолчанию (web/tv) часто отвечают «Sign in to
+# confirm you're not a bot» или «The page needs to be reloaded», а android и
+# android_vr в тот же момент отдают ролик без cookies и PO-token.
 CLIENT_CANDIDATES = (
     "web", "tv", "tv_simply", "web_safari",
     "mweb", "ios", "android", "android_vr",
 )
+FALLBACK_CLIENTS = ("android", "android_vr")
 
 LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
@@ -98,6 +90,14 @@ class NetworkError(SourceUnavailable):
     """Адрес недоступен: таймаут, обрыв TLS. Тоже повод сменить маршрут."""
 
 
+class FinalError(SourceUnavailable):
+    """Окончательная ошибка (приватное видео, гео-блок и т.п.).
+
+    Повторять другими клиентами или cookies бессмысленно — сразу отдаём
+    пользователю понятный текст.
+    """
+
+
 class TooLarge(DownloadError):
     """Готовый файл превысил лимит платформы."""
 
@@ -148,26 +148,6 @@ class MediaInfo:
 
     def will_be_too_large(self, limit_mb: int = MAX_VIDEO_MB) -> bool:
         return bool(self.duration) and self.estimated_bytes() > limit_mb * 1024 * 1024
-
-
-def parse_proxy_list(text: str) -> list[str]:
-    """Достаёт адреса вида ip:port из текстового списка прокси."""
-    result: list[str] = []
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "://" in line or "/" in line:
-            continue
-        host, sep, port = line.rpartition(":")
-        if not sep or not host or not port.isdigit():
-            continue
-        address = f"{host}:{port}"
-        if address not in result:
-            result.append(address)
-    return result
-
-
-def _proxy_url(address: str) -> str:
-    return address if "://" in address else f"http://{address}"
 
 
 def _flat_entries(stdout: bytes) -> list[MediaInfo]:
@@ -296,9 +276,6 @@ class YtDlp:
         self._good_route_at: float = 0.0
         # Режим последнего успешного запуска — для диагностики /debug/yt.
         self.last_mode = ""
-        # Кэш найденных публичных прокси и время поиска.
-        self._free_proxy_cache: list[str] = []
-        self._free_proxy_at = 0.0
 
     def _routes(self) -> list[str | None]:
         """Маршруты по порядку: основной прокси, запасные, затем прямой доступ.
@@ -356,73 +333,16 @@ class YtDlp:
     def _attempts(self) -> list[tuple[bool, str | None]]:
         """Порядок попыток: (использовать cookies, player_client).
 
-        Сначала анонимно, затем (если настроены) cookies. Публичные прокси
-        подключаются отдельным этапом после этого, когда YouTube отвечает
-        «Sign in to confirm you're not a bot». На IP хостингов анонимные
-        запросы стабильнее: cookies из браузера быстро протухают.
+        Сначала анонимно клиентами yt-dlp по умолчанию, затем анонимно
+        android/android_vr (на IP хостинга они часто работают, когда web/tv
+        требуют вход), и только потом cookies — они быстро протухают и сами
+        провоцируют проверку «не бот».
         """
         attempts: list[tuple[bool, str | None]] = [(False, None)]
+        attempts += [(False, client) for client in FALLBACK_CLIENTS]
         if self.cookies or self.cookies_from_browser:
             attempts.append((True, None))
         return attempts
-
-    async def _free_proxies(self) -> list[str]:
-        """Ищет несколько живых публичных HTTP-прокси, доступных для YouTube.
-
-        Список берётся с jsDelivr, затем небольшими партиями проверяется
-        доступность https://www.youtube.com/generate_204 через каждый прокси.
-        Результат кэшируется, чтобы не делать это на каждый запрос.
-        """
-        if self._free_proxy_at and time.monotonic() - self._free_proxy_at < FREE_PROXY_TTL:
-            return list(self._free_proxy_cache)
-        self._free_proxy_at = time.monotonic()
-        self._free_proxy_cache = []
-        candidates: list[str] = []
-        try:
-            async with httpx.AsyncClient(
-                timeout=6.0, follow_redirects=True, trust_env=False,
-            ) as client:
-                responses = await asyncio.gather(
-                    *(client.get(url) for url in FREE_PROXY_SOURCES),
-                    return_exceptions=True,
-                )
-            for response in responses:
-                if isinstance(response, httpx.Response) and response.status_code == 200:
-                    candidates.extend(parse_proxy_list(response.text))
-        except Exception as exc:  # noqa: BLE001
-            log.info("Не удалось получить список публичных прокси: %s", exc)
-            return []
-        candidates = list(dict.fromkeys(candidates))
-        random.shuffle(candidates)
-        working: list[str] = []
-        for start in range(0, min(len(candidates), 120), 60):
-            batch = candidates[start:start + 60]
-            semaphore = asyncio.Semaphore(30)
-
-            async def check(address: str) -> str | None:
-                async with semaphore:
-                    try:
-                        async with httpx.AsyncClient(
-                            proxy=_proxy_url(address), timeout=3.0,
-                            trust_env=False, follow_redirects=False,
-                        ) as client:
-                            response = await client.get(
-                                "https://www.youtube.com/generate_204"
-                            )
-                            if response.status_code in (200, 204):
-                                return address
-                    except Exception:  # noqa: BLE001
-                        return None
-                    return None
-
-            found = await asyncio.gather(*(check(item) for item in batch))
-            working.extend(item for item in found if item)
-            if len(working) >= 2:
-                break
-        self._free_proxy_cache = working[:3]
-        if self._free_proxy_cache:
-            log.info("Найдено публичных прокси для YouTube: %d", len(self._free_proxy_cache))
-        return list(self._free_proxy_cache)
 
     @staticmethod
     def _mode_name(use_cookies: bool, player_client: str | None) -> str:
@@ -523,56 +443,15 @@ class YtDlp:
                     # Сеть не работает на этом маршруте — другие режимы
                     # не помогут, сразу переходим к следующему адресу.
                     break
-                if isinstance(last, BlockedError):
-                    # Проверка «не бот» — пробуем следующий клиент/режим.
-                    log.info(
-                        "YouTube просит вход (%s, %s), пробую дальше",
-                        route or "прямое подключение", mode,
-                    )
-                    continue
-                # Приватное видео и прочие окончательные ошибки не повторяем.
-                raise last
-        # IP хостинга заблокирован проверкой «не бот» — пробуем публичные
-        # прокси (только анонимно, без передачи cookies чужим серверам).
-        if isinstance(last, BlockedError):
-            for address in await self._free_proxies():
-                args = [
-                    *self._base_args(
-                        no_playlist=no_playlist, proxy=_proxy_url(address),
-                        use_cookies=False, socket_timeout=8, retries=0,
-                    ),
-                    *extra,
-                ]
-                try:
-                    process = await asyncio.create_subprocess_exec(
-                        *args,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    stdout, stderr = await asyncio.wait_for(
-                        process.communicate(), timeout=22,
-                    )
-                except asyncio.TimeoutError:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                    await process.communicate()
-                    last = BlockedError("Публичный прокси не ответил вовремя")
-                    continue
-                except OSError:
-                    continue
-                if process.returncode == 0:
-                    self.last_mode = "anonymous+free-proxy"
-                    cache = [address] + [p for p in self._free_proxy_cache if p != address]
-                    self._free_proxy_cache = cache
-                    log.info("Сработал публичный прокси: %s", address)
-                    return stdout
-                error = self._error(stderr.decode("utf-8", "replace"))
-                if isinstance(error, (BlockedError, NetworkError)):
-                    last = error
-                    continue
-                raise error
+                if isinstance(last, FinalError):
+                    # Приватное видео, гео-блок и т.п. — повторять незачем.
+                    raise last
+                # Проверка «не бот» или временная странность клиента —
+                # пробуем следующий клиент/режим.
+                log.info(
+                    "YouTube не отдал данные (%s, %s), пробую дальше",
+                    route or "прямое подключение", mode,
+                )
         raise last or SourceUnavailable("yt-dlp не смог получить данные.")
 
     async def probe(self, url: str) -> MediaInfo:
@@ -844,36 +723,16 @@ class YtDlp:
                         progress=progress, section=section, use_cookies=use_cookies,
                         player_client=player_client, mode=mode,
                     )
-                except BlockedError as exc:
-                    # Проверка «не бот»: пробуем другой клиент/cookies на этом
-                    # же маршруте, затем следующий адрес.
+                except (BlockedError, SourceUnavailable) as exc:
+                    if isinstance(exc, FinalError):
+                        raise
+                    # «Не бот» или временная странность клиента: пробуем
+                    # другой клиент/cookies на этом же маршруте, затем
+                    # следующий адрес.
                     last = exc
                     log.info(
-                        "Маршрут %s заблокирован (%s), пробую дальше",
-                        route or "прямое подключение", mode,
-                    )
-                    for leftover in dest.glob("*"):
-                        leftover.unlink(missing_ok=True)
-        if isinstance(last, BlockedError):
-            for address in await self._free_proxies():
-                try:
-                    return await asyncio.wait_for(
-                        self._download_via(
-                            url, dest, _proxy_url(address),
-                            height=height, max_bytes=max_bytes, audio_only=audio_only,
-                            progress=progress, section=section, use_cookies=False,
-                            mode="anonymous+free-proxy",
-                            socket_timeout=8, retries=0,
-                        ),
-                        timeout=30,
-                    )
-                except (BlockedError, NetworkError, asyncio.TimeoutError) as exc:
-                    last = (
-                        exc if isinstance(exc, DownloadError)
-                        else BlockedError("Публичный прокси не успел скачать файл")
-                    )
-                    log.info(
-                        "Публичный прокси %s не подошёл: %s", address, type(exc).__name__,
+                        "Маршрут %s не сработал (%s): %s",
+                        route or "прямое подключение", mode, type(exc).__name__,
                     )
                     for leftover in dest.glob("*"):
                         leftover.unlink(missing_ok=True)
@@ -1003,19 +862,19 @@ class YtDlp:
         if "requested format is not available" in text:
             return SourceUnavailable("Выбранное качество недоступно — попробуйте другое.", output)
         if "ffmpeg" in text and ("not installed" in text or "not found" in text or "no such file" in text):
-            return SourceUnavailable(
+            return FinalError(
                 "На сервере бота не найден ffmpeg — без него нельзя склеить видео со звуком. "
                 "Сообщите администратору: нужен пакет imageio-ffmpeg.",
                 output,
             )
         if "private video" in text or "is private" in text:
-            return SourceUnavailable(
+            return FinalError(
                 "Видео приватное: его видит только автор и приглашённые. "
                 "Файлом прислать не получится — попросите у автора доступ или другую ссылку.",
                 output,
             )
         if "members-only" in text or "join this channel" in text:
-            return SourceUnavailable(
+            return FinalError(
                 "Видео доступно только участникам канала (спонсорам). Файлом прислать не получится.",
                 output,
             )
@@ -1031,23 +890,23 @@ class YtDlp:
             or "geo" in text and "restrict" in text
             or "geo-restricted" in text
         ):
-            return SourceUnavailable(
+            return FinalError(
                 "Видео заблокировано в регионе сервера бота (гео-ограничение). "
                 "Откройте его по ссылке — в вашем регионе оно может работать.",
                 output,
             )
         if "live event will begin" in text or "premieres in" in text:
-            return SourceUnavailable("Премьера или эфир ещё не начались — попробуйте позже.", output)
+            return FinalError("Премьера или эфир ещё не начались — попробуйте позже.", output)
         if "login" in text or "sign in" in text:
             return SourceUnavailable("Видео требует входа в аккаунт — без cookies доступно только по ссылке.", output)
         if "unsupported" in text and "url" in text:
-            return SourceUnavailable("Для этой ссылки нет видео или это не поддерживаемый сайт.", output)
+            return FinalError("Для этой ссылки нет видео или это не поддерживаемый сайт.", output)
         if "is not a valid url" in text:
-            return SourceUnavailable("Это не похоже на ссылку на видео.", output)
+            return FinalError("Это не похоже на ссылку на видео.", output)
         if "video unavailable" in text or "not found" in text or "does not exist" in text:
-            return SourceUnavailable("Видео недоступно: удалено, скрыто или ссылка неверна.", output)
+            return FinalError("Видео недоступно: удалено, скрыто или ссылка неверна.", output)
         if "unsupported url" in text:
-            return SourceUnavailable("Этот сайт не поддерживается.", output)
+            return FinalError("Этот сайт не поддерживается.", output)
         if "timed out" in text or "timeout" in text:
             return SourceUnavailable("Источник не ответил вовремя — попробуйте ещё раз.", output)
         log.warning("yt-dlp: %s", output[-1500:])

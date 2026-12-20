@@ -32,6 +32,7 @@ from bot import (
 )
 from catalog import Catalog
 from downloader import (
+    FALLBACK_CLIENTS,
     DownloadError,
     MediaInfo,
     SourceUnavailable,
@@ -194,9 +195,11 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 out = await ytdlp._run("https://example.com", ["--dump-single-json"])
 
             self.assertEqual(out, b"{}")
-            # Первая попытка — анонимно, вторая — с временной копией cookies.
-            self.assertEqual(len(calls), 2)
-            self.assertNotIn("--cookies", calls[0])
+            # Анонимные попытки (клиенты по умолчанию и запасные), затем cookies.
+            self.assertEqual(len(calls), len(FALLBACK_CLIENTS) + 2)
+            for call in calls[:-1]:
+                self.assertNotIn("--cookies", call)
+                self.assertNotIn("--cookies-from-browser", call)
             self.assertNotEqual(captured["cookie_arg"], str(master))
             self.assertTrue(Path(captured["cookie_arg"]).name.startswith("youmax-cookies-"))
             # Исходный файл не тронут, временная копия удалена после запуска.
@@ -252,49 +255,25 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(ytdlp, "_download_via", side_effect=fake_download_via):
                 path = await ytdlp.download("https://example.com", dest, max_bytes=1024)
         self.assertEqual(path, dest / "ok.mp4")
-        self.assertEqual(clients, [None, None])
-        self.assertEqual(attempts, [False, True])
+        self.assertEqual(clients, [None, *FALLBACK_CLIENTS, None])
+        self.assertEqual(attempts, [False] * (len(FALLBACK_CLIENTS) + 1) + [True])
 
-    async def test_run_falls_back_to_free_proxy_anonymously(self) -> None:
-        import tempfile
-        from unittest.mock import AsyncMock
+    async def test_download_final_error_is_not_retried(self) -> None:
+        from downloader import FinalError
 
-        from downloader import parse_proxy_list
+        calls = 0
 
-        self.assertEqual(
-            parse_proxy_list("# c\n1.2.3.4:8080\nhttp://5.6.7.8:80\nbad\n1.2.3.4:8080\n"),
-            ["1.2.3.4:8080"],
-        )
-        calls: list[tuple] = []
+        async def fake_download_via(url, dest, route, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise FinalError("private")
 
-        class FakeProcess:
-            def __init__(self, returncode: int, stdout: bytes, stderr: bytes) -> None:
-                self.returncode = returncode
-                self._stdout = stdout
-                self._stderr = stderr
-
-            async def communicate(self):
-                return self._stdout, self._stderr
-
-        async def fake_exec(*args, **kwargs):
-            calls.append(args)
-            proxy = args[args.index("--proxy") + 1] if "--proxy" in args else ""
-            if proxy == "http://1.2.3.4:8080":
-                self.assertNotIn("--cookies", args)
-                self.assertNotIn("--cookies-from-browser", args)
-                return FakeProcess(0, b"{}", b"")
-            return FakeProcess(1, b"", b"ERROR: Sign in to confirm you're not a bot")
-
+        ytdlp = YtDlp("yt-dlp", cookies="cookies.txt", ffmpeg="")
         with tempfile.TemporaryDirectory() as tmp:
-            master = Path(tmp) / "cookies.txt"
-            master.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
-            ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
-            with patch.object(
-                ytdlp, "_free_proxies", new=AsyncMock(return_value=["1.2.3.4:8080"]),
-            ), patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
-                out = await ytdlp._run("https://example.com", ["--dump-single-json"])
-        self.assertEqual(out, b"{}")
-        self.assertEqual(ytdlp.last_mode, "anonymous+free-proxy")
+            with patch.object(ytdlp, "_download_via", side_effect=fake_download_via):
+                with self.assertRaises(FinalError):
+                    await ytdlp.download("https://example.com", Path(tmp), max_bytes=1024)
+        self.assertEqual(calls, 1)
 
     async def test_cookie_copy_keeps_cookies_unchanged(self) -> None:
         import tempfile

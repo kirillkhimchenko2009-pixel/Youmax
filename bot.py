@@ -68,15 +68,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.0-youmax"
-# Ключевые cookies авторизованной сессии YouTube (только имена, без значений).
-AUTH_COOKIE_NAMES = frozenset({
-    "SID", "SSID", "HSID", "APISID", "SAPISID", "LOGIN_INFO",
-    "__Secure-1PSID", "__Secure-3PSID",
-    "__Secure-1PAPISID", "__Secure-3PAPISID",
-    "__Secure-1PSIDTS", "__Secure-3PSIDTS",
-    "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
-})
+VERSION = "2.1.1-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1533,51 +1525,32 @@ async def run_webhook(settings: Settings) -> None:
         """Диагностика: подхватились ли cookies и отвечает ли YouTube.
 
         Показывает только факты (есть файл, сколько строк), но не сами cookies.
-        Результат поиска кэшируется на 10 минут, чтобы страницу нельзя было
-        использовать для нагрузки на YouTube.
+        Результаты кэшируются на 10 минут, чтобы страницу нельзя было
+        использовать для нагрузки на YouTube. Пробы: ?probe=comments|shorts|download.
         """
         ytdlp = bot._ytdlp if bot is not None else build_ytdlp(settings)
         cookies_path = getattr(ytdlp, "cookies", None)
         lines = 0
-        cookie_names: set[str] = set()
-        cookie_domains: set[str] = set()
-        cookie_meta: list[dict[str, object]] = []
-        bad_cookie_lines = 0
         cookies_expired = 0
-        nearest_expiry: int | None = None
         if cookies_path and Path(cookies_path).exists():
             now = time.time()
             text = Path(cookies_path).read_text(encoding="utf-8", errors="replace")
             for raw in text.splitlines():
                 line = raw.strip()
-                if not line:
-                    continue
-                # Netscape-экспорт помечает HttpOnly-cookies префиксом
-                # #HttpOnly_ — это настоящие cookies, а не комментарий.
                 if line.startswith("#HttpOnly_"):
                     line = line[len("#HttpOnly_"):]
-                elif line.startswith("#"):
+                elif not line or line.startswith("#"):
                     continue
                 parts = line.split("\t")
                 if len(parts) < 7:
-                    bad_cookie_lines += 1
                     continue
                 lines += 1
-                cookie_names.add(parts[5])
-                cookie_domains.add(parts[0])
                 try:
                     expires = int(parts[4])
                 except ValueError:
                     expires = 0
-                    bad_cookie_lines += 1
                 if expires and expires < now:
                     cookies_expired += 1
-                elif expires and (nearest_expiry is None or expires < nearest_expiry):
-                    nearest_expiry = expires
-                cookie_meta.append({
-                    "domain": parts[0], "path": parts[2], "secure": parts[3],
-                    "expires": parts[4], "name": parts[5],
-                })
         try:
             from importlib.metadata import version as package_version
             ejs_version = package_version("yt-dlp-ejs")
@@ -1600,14 +1573,6 @@ async def run_webhook(settings: Settings) -> None:
             "cookies_file": bool(cookies_path and Path(cookies_path).exists()),
             "cookies_lines": lines,
             "cookies_expired": cookies_expired,
-            "cookies_expiring_days": (
-                round((nearest_expiry - time.time()) / 86400, 1) if nearest_expiry else None
-            ),
-            "auth_cookies": sorted(cookie_names & AUTH_COOKIE_NAMES),
-            "cookie_names": sorted(cookie_names),
-            "cookie_domains": sorted(cookie_domains),
-            "bad_cookie_lines": bad_cookie_lines,
-            "cookie_meta": cookie_meta,
             "cookies_env_set": bool(_env("COOKIES_BASE64")),
             "cookies_env_len": len(_env("COOKIES_BASE64") or ""),
             "cookies_bundle": COOKIES_BUNDLE.is_file(),
@@ -1624,10 +1589,6 @@ async def run_webhook(settings: Settings) -> None:
                 debug_yt._probe_cache = cache_map
             cache_key = (
                 probe
-                + (":master" if request.query.get("master") == "1" else "")
-                + (":" + (request.query.get("case") or "plain_skip") if probe == "diag" else "")
-                + (":" + (request.query.get("vid") or "") + ":" + (request.query.get("pc") or "")
-                   + ":" + (request.query.get("mc") or "") if probe == "diag" else "")
                 + (":" + (request.query.get("vid") or "") if probe == "download" else "")
             )
             entry = cache_map.get(cache_key)
@@ -1650,427 +1611,6 @@ async def run_webhook(settings: Settings) -> None:
                         ok=bool(items), count=len(items),
                         titles=[item.title[:50] for item in items[:3]],
                     )
-                elif probe == "diag":
-                    # Одна диагностическая команда yt-dlp без параллельных
-                    # процессов (на Render Free это приводило к OOM).
-                    case = request.query.get("case") or "plain_skip"
-                    rick = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-                    jungle = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
-                    comment_args = "youtube:max_comments=3,all,0;comment_sort=top"
-                    skip_args = "youtube:player_skip=webpage"
-                    # (URL, аргументы, передавать ли cookies)
-                    cases: dict[str, tuple[str, list[str], bool]] = {
-                        "plain_skip": (
-                            rick,
-                            ["--dump-single-json", "--skip-download",
-                             "--extractor-args", skip_args],
-                            True,
-                        ),
-                        "plain_skip_nocookies": (
-                            rick,
-                            ["--dump-single-json", "--skip-download",
-                             "--extractor-args", skip_args],
-                            False,
-                        ),
-                        "jungle_skip": (
-                            jungle,
-                            ["--dump-single-json", "--skip-download",
-                             "--extractor-args", skip_args],
-                            True,
-                        ),
-                        "jungle_skip_nocookies": (
-                            jungle,
-                            ["--dump-single-json", "--skip-download",
-                             "--extractor-args", skip_args],
-                            False,
-                        ),
-                        "comments_skip": (
-                            rick,
-                            ["--dump-single-json", "--skip-download", "--write-comments",
-                             "--extractor-args", comment_args + ";player_skip=webpage"],
-                            True,
-                        ),
-                        "comments_skip_nocookies": (
-                            rick,
-                            ["--dump-single-json", "--skip-download", "--write-comments",
-                             "--extractor-args", comment_args + ";player_skip=webpage"],
-                            False,
-                        ),
-                        "comments_web_skip": (
-                            rick,
-                            ["--dump-single-json", "--skip-download", "--write-comments",
-                             "--extractor-args", comment_args + ";player_client=web;player_skip=webpage"],
-                            True,
-                        ),
-                    }
-                    if case == "anyvideo":
-                        import re as _re
-                        vid = request.query.get("vid") or "jNQXAC9IVRw"
-                        pc = request.query.get("pc") or ""
-                        if not _re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
-                            result.update(ok=False, error="bad vid")
-                            entry = None
-                        elif pc and not _re.fullmatch(r"[a-z_,]+", pc):
-                            result.update(ok=False, error="bad pc")
-                            entry = None
-                        else:
-                            extracted = "youtube:player_skip=webpage"
-                            if pc:
-                                extracted += f";player_client={pc}"
-                            cases["anyvideo"] = (
-                                f"https://www.youtube.com/watch?v={vid}",
-                                ["--dump-single-json", "--skip-download",
-                                 "--extractor-args", extracted],
-                                request.query.get("mc") == "1",
-                            )
-                            entry = cases["anyvideo"]
-                    else:
-                        entry = cases.get(case)
-                    if entry is None:
-                        result.update(ok=False, error="unknown case")
-                    else:
-                        url, extra, use_cookies = entry
-                        copy = ytdlp._cookie_copy() if use_cookies else None
-                        started = time.monotonic()
-                        try:
-                            base = [
-                                arg for arg in ytdlp._base_args(
-                                    cookies=str(copy) if copy else None,
-                                    use_cookies=use_cookies,
-                                )
-                                if arg != "--no-warnings"
-                            ]
-                            proc = await asyncio.create_subprocess_exec(
-                                *base, "--verbose", *extra, url,
-                                stdout=asyncio.subprocess.PIPE,
-                                stderr=asyncio.subprocess.PIPE,
-                            )
-                            timed_out = False
-                            try:
-                                out, err = await asyncio.wait_for(proc.communicate(), timeout=110)
-                            except asyncio.TimeoutError:
-                                timed_out = True
-                                try:
-                                    proc.kill()
-                                except ProcessLookupError:
-                                    pass
-                                out, err = await proc.communicate()
-                            text = (err or b"").decode("utf-8", "replace")
-                            notes: list[str] = []
-                            for line in text.splitlines():
-                                low = line.lower()
-                                if "set-cookie" in low or "cookie:" in low:
-                                    continue
-                                if any(k in low for k in (
-                                    "found youtube", "no longer valid", "sign in",
-                                    "no player", "player url", "player_client",
-                                    "downloading ", "warning", "error",
-                                    "429", "too many", "js runtimes", "extracting url",
-                                )):
-                                    notes.append(line.strip()[:220])
-                            summary: dict[str, object] = {
-                                "case": case,
-                                "vid": request.query.get("vid") or "",
-                                "pc": request.query.get("pc") or "",
-                                "mc": request.query.get("mc") or "",
-                                "elapsed": round(time.monotonic() - started, 1),
-                                "returncode": proc.returncode,
-                                "timed_out": timed_out,
-                                "notes": notes[:60],
-                            }
-                            if proc.returncode == 0:
-                                try:
-                                    data = json.loads((out or b"").decode("utf-8", "replace"))
-                                except ValueError:
-                                    data = {}
-                                summary.update(
-                                    ok=True,
-                                    comments=len(data.get("comments") or []),
-                                    formats=len(data.get("formats") or []),
-                                    title=(data.get("title") or "")[:60],
-                                )
-                            else:
-                                summary["ok"] = False
-                            result.update(summary)
-                        finally:
-                            ytdlp._drop_cookie_copy(copy)
-                elif probe == "auth":
-                    # Как сам yt-dlp видит cookies: загружает ли их и считает
-                    # ли сессию авторизованной (от этого зависит выбор клиента).
-                    from yt_dlp import YoutubeDL
-
-                    copy = ytdlp._cookie_copy()
-                    messages: list[str] = []
-
-                    class _Logger:
-                        def debug(self, msg: str) -> None:
-                            pass
-
-                        def info(self, msg: str) -> None:
-                            pass
-
-                        def warning(self, msg: str) -> None:
-                            messages.append(str(msg)[:300])
-
-                        def error(self, msg: str) -> None:
-                            messages.append(str(msg)[:300])
-
-                    try:
-                        with YoutubeDL({
-                            "cookiefile": str(copy) if copy else None,
-                            "quiet": True,
-                            "logger": _Logger(),
-                            "socket_timeout": 5,
-                        }) as ydl:
-                            ie = ydl.get_info_extractor("Youtube")
-                            yt_cookies = ie._youtube_cookies
-                            jar_cookies = ydl.cookiejar.get_cookies_for_url(
-                                "https://www.youtube.com"
-                            )
-                            result.update(
-                                ok=bool(ie.is_authenticated),
-                                auth_ok=bool(ie.is_authenticated),
-                                yt_cookie_names=sorted(yt_cookies.keys()),
-                                yt_cookie_domains=sorted({c.domain for c in jar_cookies}),
-                                jar_names=sorted({c.name for c in ydl.cookiejar.get_cookies_for_url("https://www.youtube.com")}),
-                                jar_domains=sorted({c.domain for c in ydl.cookiejar}),
-                                messages=messages[:15],
-                            )
-                    finally:
-                        ytdlp._drop_cookie_copy(copy)
-                elif probe == "cliauth":
-                    # Проверяем именно CLI-процесс yt-dlp: какую версию он
-                    # запускает, видит ли cookies и какие player-клиенты выбирает.
-                    copy = ytdlp._cookie_copy()
-                    try:
-                        ver_proc = await asyncio.create_subprocess_exec(
-                            ytdlp.binary, "--version",
-                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                        )
-                        ver_out, ver_err = await asyncio.wait_for(ver_proc.communicate(), timeout=20)
-                        base = [
-                            arg for arg in ytdlp._base_args(
-                                cookies=str(copy) if copy else None,
-                            )
-                            if arg != "--no-warnings"
-                        ]
-                        cmd = [
-                            *base, "--verbose", "--skip-download", "--simulate",
-                            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
-                        ]
-                        proc = await asyncio.create_subprocess_exec(
-                            *cmd,
-                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                        )
-                        out, err = await asyncio.wait_for(proc.communicate(), timeout=100)
-                        text = (out + b"\n" + err).decode("utf-8", "replace")
-                        kept: list[str] = []
-                        for line in text.splitlines():
-                            low = line.lower()
-                            if "set-cookie" in low or "cookie:" in low:
-                                continue
-                            if any(
-                                key in low
-                                for key in (
-                                    "downloading ", "player_client", "sign in",
-                                    "error", "warning", "cookie", "js runtime",
-                                )
-                            ):
-                                kept.append(line[:220])
-                        result.update(
-                            ok=proc.returncode == 0,
-                            binary=ytdlp.binary,
-                            which=shutil.which(ytdlp.binary),
-                            cli_version=(ver_out or ver_err).decode("utf-8", "replace").strip(),
-                            copy_exists=bool(copy and Path(copy).exists()),
-                            lines=kept[:50],
-                        )
-                    finally:
-                        ytdlp._drop_cookie_copy(copy)
-                elif probe == "jar":
-                    # Что происходит с cookie-jar после первого запроса к YouTube:
-                    # какие cookies добавляются/исчезают и остаётся ли сессия
-                    # авторизованной. Значения cookies не показываем.
-                    import urllib.request
-
-                    from yt_dlp import YoutubeDL
-
-                    copy = ytdlp._cookie_copy()
-                    if request.query.get("master") == "1" and ytdlp.cookies:
-                        ytdlp._drop_cookie_copy(copy)
-                        payload = Path(ytdlp.cookies).read_bytes()
-                        fd, tmp_name = tempfile.mkstemp(prefix="youmax-raw-", suffix=".txt")
-                        with os.fdopen(fd, "wb") as handle:
-                            handle.write(payload)
-                        copy = Path(tmp_name)
-                    messages: list[str] = []
-
-                    class _Logger2:
-                        def debug(self, msg: str) -> None:
-                            pass
-
-                        def info(self, msg: str) -> None:
-                            pass
-
-                        def warning(self, msg: str) -> None:
-                            messages.append(str(msg)[:300])
-
-                        def error(self, msg: str) -> None:
-                            messages.append(str(msg)[:300])
-
-                    try:
-                        with YoutubeDL({
-                            "cookiefile": str(copy) if copy else None,
-                            "quiet": True,
-                            "logger": _Logger2(),
-                            "socket_timeout": 15,
-                        }) as ydl:
-                            ie = ydl.get_info_extractor("Youtube")
-
-                            def names_for_youtube() -> list[str]:
-                                return sorted({
-                                    c.name for c in ydl.cookiejar.get_cookies_for_url(
-                                        "https://www.youtube.com"
-                                    )
-                                })
-
-                            before = names_for_youtube()
-                            auth_before = bool(ie._has_auth_cookies)
-                            set_cookies: list[str] = []
-                            try:
-                                req = urllib.request.Request(
-                                    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
-                                    headers={"User-Agent": (
-                                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                        "Chrome/131.0.0.0 Safari/537.36"
-                                    )},
-                                )
-                                resp = ydl.urlopen(req)
-                                for header in resp.headers.get_all("Set-Cookie") or []:
-                                    name = header.split("=", 1)[0].strip()[:60]
-                                    attrs = []
-                                    for part in header.split(";"):
-                                        low = part.strip().lower()
-                                        if low.startswith(("domain=", "path=", "max-age=", "expires=")):
-                                            attrs.append(low[:90])
-                                    set_cookies.append(f"{name} [{'; '.join(attrs[:4])}]")
-                                resp.read(2048)
-                                resp.close()
-                            except Exception as exc:  # noqa: BLE001
-                                messages.append(f"request error: {type(exc).__name__}: {exc}")
-                            after = names_for_youtube()
-                            result.update(
-                                ok=True,
-                                auth_before=auth_before,
-                                auth_after=bool(ie._has_auth_cookies),
-                                before=before,
-                                after=after,
-                                removed=sorted(set(before) - set(after)),
-                                added=sorted(set(after) - set(before)),
-                                set_cookie_names=set_cookies[:30],
-                                messages=messages[:20],
-                            )
-                    finally:
-                        ytdlp._drop_cookie_copy(copy)
-                elif probe == "clients":
-                    # Перебираем player-клиенты YouTube с cookies и без них:
-                    # некоторые клиенты проходят с IP Render, другие получают
-                    # «Sign in to confirm you're not a bot».
-                    raw_base = ytdlp._base_args()
-
-                    def without_cookies(args: list[str]) -> list[str]:
-                        out: list[str] = []
-                        skip_next = False
-                        for item in args:
-                            if skip_next:
-                                skip_next = False
-                                continue
-                            if item in ("--cookies", "--cookies-from-browser"):
-                                skip_next = True
-                                continue
-                            out.append(item)
-                        return out
-
-                    copy = ytdlp._cookie_copy()
-                    raw_copy: Path | None = None
-                    try:
-                        no_cookies = without_cookies(raw_base)
-                        cookie_args = [
-                            arg.replace(str(ytdlp.cookies), str(copy))
-                            if copy and ytdlp.cookies else arg
-                            for arg in raw_base
-                        ]
-                        if ytdlp.cookies:
-                            payload = Path(ytdlp.cookies).read_bytes()
-                            fd, raw_name = tempfile.mkstemp(prefix="youmax-raw-", suffix=".txt")
-                            with os.fdopen(fd, "wb") as handle:
-                                handle.write(payload)
-                            raw_copy = Path(raw_name)
-                        master_args = [
-                            arg.replace(str(ytdlp.cookies), str(raw_copy))
-                            if raw_copy and ytdlp.cookies else arg
-                            for arg in raw_base
-                        ]
-                        url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
-                        variants: list[tuple[str, list[str]]] = [
-                            ("master_default", master_args),
-                            ("master_web", [*master_args, "--extractor-args", "youtube:player_client=web"]),
-                            ("master_mweb", [*master_args, "--extractor-args", "youtube:player_client=mweb"]),
-                            ("master_tv_downgraded", [*master_args, "--extractor-args", "youtube:player_client=tv_downgraded"]),
-                            ("master_tv", [*master_args, "--extractor-args", "youtube:player_client=tv"]),
-                            ("master_android_vr", [*master_args, "--extractor-args", "youtube:player_client=android_vr"]),
-                            ("master_ios", [*master_args, "--extractor-args", "youtube:player_client=ios"]),
-                            ("master_web_embedded", [*master_args, "--extractor-args", "youtube:player_client=web_embedded"]),
-                            ("master_web_safari", [*master_args, "--extractor-args", "youtube:player_client=web_safari"]),
-                            ("aug_web", [*cookie_args, "--extractor-args", "youtube:player_client=web"]),
-                            ("aug_tv_downgraded", [*cookie_args, "--extractor-args", "youtube:player_client=tv_downgraded"]),
-                        ]
-
-                        semaphore = asyncio.Semaphore(2)
-
-                        async def run_variant(name: str, args: list[str]) -> dict[str, object]:
-                            async with semaphore:
-                                cmd = [*args, "--dump-single-json", "--skip-download", url]
-                                try:
-                                    proc = await asyncio.create_subprocess_exec(
-                                        *cmd,
-                                        stdout=asyncio.subprocess.PIPE,
-                                        stderr=asyncio.subprocess.PIPE,
-                                    )
-                                    out, err = await asyncio.wait_for(proc.communicate(), timeout=35)
-                                    if proc.returncode == 0:
-                                        try:
-                                            data = json.loads(out.decode("utf-8", "replace"))
-                                        except ValueError:
-                                            data = {}
-                                        formats = data.get("formats") or []
-                                        return {
-                                            "variant": name,
-                                            "ok": True,
-                                            "formats": len(formats),
-                                            "with_url": sum(1 for f in formats if f.get("url")),
-                                            "title": (data.get("title") or "")[:60],
-                                        }
-                                    text = err.decode("utf-8", "replace")
-                                    error = ""
-                                    for line in text.splitlines():
-                                        if "ERROR:" in line:
-                                            error = line.strip()[:240]
-                                    return {"variant": name, "ok": False, "error": error}
-                                except asyncio.TimeoutError:
-                                    return {"variant": name, "ok": False, "error": "timeout"}
-
-                        results = await asyncio.gather(*[
-                            run_variant(name, args) for name, args in variants
-                        ])
-                        result.update(
-                            ok=True,
-                            results=list(results),
-                        )
-                    finally:
-                        ytdlp._drop_cookie_copy(copy)
-                        ytdlp._drop_cookie_copy(raw_copy)
                 elif probe == "download":
                     vid = request.query.get("vid") or "dQw4w9WgXcQ"
                     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):

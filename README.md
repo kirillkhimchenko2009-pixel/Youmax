@@ -86,7 +86,7 @@ python bot.py --check        # проверить токен
 | `WORK_DIR` | Временная папка для файлов | `tmp` |
 | `YTDLP_BIN` | Путь к yt-dlp | `yt-dlp` |
 | `YTDLP_PROXY` | Прокси для yt-dlp, напр. `http://127.0.0.1:10809` | — |
-| `COOKIES_FILE` | Cookies YouTube (`cookies.txt`) — если YouTube требует «подтвердите, что вы не робот» | — |
+| `COOKIES_FILE` | Запасные cookies YouTube (`cookies.txt`) — подключаются, только если анонимный запрос упёрся в проверку «не бот» | — |
 | `LOG_LEVEL` | `DEBUG` / `INFO` / `WARNING` | `INFO` |
 | `WEBHOOK_PATH` | Путь, на который MAX шлёт события | `/webhook` |
 | `WEBHOOK_HOST` / `WEBHOOK_PORT` | Хост и порт для `--webhook` | `0.0.0.0` / `8080` |
@@ -121,11 +121,13 @@ python bot.py --webhook
 
 Бот использует официальный [yt-dlp](https://github.com/yt-dlp/yt-dlp). По текущей документации yt-dlp для полноценного YouTube extraction нужны компонент [yt-dlp-ejs](https://github.com/yt-dlp/ejs) и JavaScript runtime. В сборке Render они ставятся автоматически (EJS через `yt-dlp[default]`, runtime Deno — `deno_bootstrap.py` ставит его в `.deno`, а `start.sh` добавляет в PATH и при необходимости доустанавливает при старте). Для склейки видео+аудио и MP3 в `requirements.txt` добавлен `imageio-ffmpeg`, поэтому системный ffmpeg на хостинге не требуется. Это позволяет yt-dlp выполнять меняющиеся JavaScript-проверки YouTube, но не отменяет блокировки IP дата-центров или требования аккаунта.
 
-YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». Если сессия требует подтверждения, экспортируйте cookies из вошедшего в YouTube браузера и передайте как `COOKIES_BASE64` (инструкция ниже). Если YouTube блокирует сам IP Render, cookies и другой open-source downloader не гарантируют восстановление; потребуется сеть/прокси, которую YouTube принимает. Обновляйте yt-dlp: изменения на сайте могут ломать старые версии.
+YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». На практике на Render ошибку вызывали два фактора: 429 на HTML-странице `watch` (обойдено `youtube:player_skip=webpage` — yt-dlp берёт данные через API) и протухшие cookies из браузера: с ними YouTube считал сессию невалидной и включал проверку «не бот». Поэтому бот **сначала всегда пробует анонимный запрос без cookies**, и только при ошибке проверки повторяет запрос с cookies (если они настроены). Свежие анонимные запросы с IP Render работают быстрее и стабильнее.
+
+Часть роликов IP Render всё равно закрывает проверкой «не бот» даже без cookies — это ограничение адреса хостинга, cookies и другой open-source downloader его не гарантированно обходят; поможет только принимаемый YouTube прокси (`YTDLP_PROXY` / `YTDLP_PROXY_POOL`). Обновляйте yt-dlp: изменения на сайте могут ломать старые версии.
 
 ### Cookies для хостинга (Render)
 
-Когда YouTube просит «подтвердите, что вы не робот», нужно передать cookies авторизованного аккаунта:
+Cookies нужны только как запасной вариант, когда YouTube просит «подтвердите, что вы не робот»:
 
 1. В браузере войдите в youtube.com.
 2. Поставьте расширение **Get cookies.txt LOCALLY** (Chrome/Firefox) и на открытой странице youtube.com экспортируйте `cookies.txt`.
@@ -133,9 +135,9 @@ YouTube может ограничивать запросы с серверных
    ```powershell
    [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\cookies.txt")) | Set-Clipboard
    ```
-4. На Render добавьте переменную `COOKIES_BASE64` со этой строкой и перезапустите сервис — бот сам соберёт из неё `cookies.txt`.
+4. На Render добавьте переменную `COOKIES_BASE64` с этой строкой и перезапустите сервис — бот сам соберёт из неё `cookies.txt`.
 
-Локально на своём ПК проще указать `COOKIES_FROM_BROWSER=firefox` (или chrome/edge) — тогда ничего экспортировать не нужно. Cookies YouTube время от времени устаревают — если блокировка вернулась, обновите экспорт.
+В репозитории также лежит зашифрованная сборка `cookies.enc` (AES-GCM, ключ выводится из `MAX_BOT_TOKEN`); она расшифровывается при старте, если `COOKIES_FILE` не задан. Значения cookies в открытом виде в репозиторий не попадают. Локально проще указать `COOKIES_FROM_BROWSER=firefox` (или chrome/edge). Cookies YouTube быстро устаревают — обновляйте экспорт, если запасной режим перестал помогать.
 
 ## Тесты
 

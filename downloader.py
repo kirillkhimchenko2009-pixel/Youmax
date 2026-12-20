@@ -511,9 +511,9 @@ class YtDlp:
                     if meta.get("api") and meta.get("type") == "https" and uri:
                         bases.append(str(uri).rstrip("/"))
         except Exception as exc:  # noqa: BLE001
-            log.info("Список Invidious недоступен: %s", type(exc).__name__)
-        if INVIDIOUS_FALLBACK_BASE not in bases:
-            bases.insert(0, INVIDIOUS_FALLBACK_BASE)
+            log.info("Список Invidious недоступен: %s: %s", type(exc).__name__, str(exc)[:160])
+        if not bases:
+            bases.append(INVIDIOUS_FALLBACK_BASE)
         return bases
 
     async def _invidious_get(
@@ -782,6 +782,8 @@ class YtDlp:
             report["heights"] = self._invidious_heights(data)
         except Exception as exc:  # noqa: BLE001
             report["meta"] = f"fail: {str(exc)[:120]}"
+            report["details"] = str(getattr(exc, "details", "") or "")[:300]
+            report["base"] = self._invidious_base or ""
             return report
         for local in ("false", "true"):
             try:

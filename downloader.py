@@ -554,13 +554,26 @@ class YtDlp:
         self._invidious_base = None
         raise SourceUnavailable("Резервный источник YouTube недоступен.", str(last_error or ""))
 
-    @staticmethod
-    def _invidious_height(item: dict) -> int:
+    # itag YouTube, у которых API не всегда присылает height/qualityLabel.
+    _ITAG_HEIGHTS = {
+        160: 144, 278: 144, 133: 240, 242: 240, 134: 360, 243: 360,
+        135: 480, 244: 480, 136: 720, 247: 720, 137: 1080, 248: 1080,
+        299: 1080, 264: 1440, 271: 1440, 266: 2160, 313: 2160,
+        17: 144, 36: 240, 18: 360, 22: 720,
+    }
+
+    @classmethod
+    def _invidious_height(cls, item: dict) -> int:
         label = str(item.get("qualityLabel") or "")
         match = re.match(r"(\d+)p", label)
         if match:
             return int(match.group(1))
-        return int(item.get("height") or 0)
+        if item.get("height"):
+            return int(item.get("height") or 0)
+        try:
+            return cls._ITAG_HEIGHTS.get(int(item.get("itag") or 0), 0)
+        except (TypeError, ValueError):
+            return 0
 
     @classmethod
     def _invidious_heights(cls, data: dict) -> list[int]:
@@ -654,26 +667,69 @@ class YtDlp:
         section: tuple[str, str] | None,
     ) -> Path:
         total_expected = sum(int(f.get("clen") or 0) for f in formats.values())
-        done = 0
+        completed = 0
         paths: dict[str, Path] = {}
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(15.0, read=60.0), follow_redirects=True,
-            trust_env=False, headers={"User-Agent": "Mozilla/5.0"},
-            proxy=self.proxy,
-        ) as client:
-            for label, fmt in formats.items():
-                suffix = ".m4a" if label == "audio" else ".mp4"
-                path = dest / f"{video_id}-{label}{suffix}"
-                async with client.stream("GET", str(fmt["url"])) as response:
-                    if response.status_code not in (200, 206):
-                        raise SourceUnavailable(f"CDN отклонил поток ({response.status_code}).")
-                    with path.open("wb") as handle:
-                        async for chunk in response.aiter_bytes(256 * 1024):
-                            handle.write(chunk)
-                            done += len(chunk)
-                            if progress and total_expected:
-                                progress(min(99.0, done * 100.0 / total_expected))
-                paths[label] = path
+        # Сначала пробуем CDN напрямую (обычно быстрее и не жжёт WARP),
+        # затем через WARP-прокси, если прямой путь закрыт.
+        proxies: list[str | None] = [None]
+        if self.proxy:
+            proxies.append(self.proxy)
+        for label, fmt in formats.items():
+            suffix = ".m4a" if label == "audio" else ".mp4"
+            path = dest / f"{video_id}-{label}{suffix}"
+            last_exc: Exception | None = None
+            for proxy in proxies:
+                written = 0
+                try:
+                    async with httpx.AsyncClient(
+                        timeout=httpx.Timeout(15.0, read=30.0), follow_redirects=True,
+                        trust_env=False, headers={"User-Agent": "Mozilla/5.0"},
+                        proxy=proxy,
+                    ) as client:
+                        async with client.stream("GET", str(fmt["url"])) as response:
+                            if response.status_code not in (200, 206):
+                                raise SourceUnavailable(
+                                    f"CDN отклонил поток ({response.status_code}).",
+                                )
+                            limit = (
+                                max_bytes if audio_only
+                                else max(max_bytes * 2, max_bytes + 64 * 1024 * 1024)
+                            )
+                            with path.open("wb") as handle:
+                                async for chunk in response.aiter_bytes(256 * 1024):
+                                    handle.write(chunk)
+                                    written += len(chunk)
+                                    if max_bytes and written > limit:
+                                        raise TooLarge(
+                                            written, limit,
+                                            kind="аудио" if audio_only else "видео",
+                                        )
+                                    if progress and total_expected:
+                                        progress(min(
+                                            99.0,
+                                            (completed + written) * 100.0 / total_expected,
+                                        ))
+                    if written <= 0:
+                        raise SourceUnavailable("CDN отдал пустой поток.")
+                    break
+                except TooLarge:
+                    path.unlink(missing_ok=True)
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    path.unlink(missing_ok=True)
+                    last_exc = exc
+                    log.info(
+                        "Поток Invidious (%s, %s) не скачался: %s",
+                        label, "через прокси" if proxy else "напрямую",
+                        f"{type(exc).__name__}: {str(exc)[:120]}",
+                    )
+            else:
+                raise SourceUnavailable(
+                    "Резервный источник не смог скачать поток.",
+                    f"{type(last_exc).__name__}: {str(last_exc)[:250]}",
+                )
+            paths[label] = path
+            completed += path.stat().st_size
 
         total_size = sum(item.stat().st_size for item in paths.values())
         if audio_only and max_bytes and total_size > max_bytes:
@@ -749,6 +805,8 @@ class YtDlp:
             except asyncio.CancelledError:
                 raise
             except TooLarge:
+                for leftover in dest.glob("*"):
+                    leftover.unlink(missing_ok=True)
                 raise
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
@@ -1147,7 +1205,11 @@ class YtDlp:
                             last = retry_exc
                             for leftover in dest.glob("*"):
                                 leftover.unlink(missing_ok=True)
-        if isinstance(last, BlockedError) and detect_source(url) == "youtube":
+        if (
+            isinstance(last, SourceUnavailable)
+            and not isinstance(last, FinalError)
+            and detect_source(url) == "youtube"
+        ):
             log.info("YouTube заблокировал все клиенты — пробую Invidious")
             try:
                 path = await self._invidious_download(

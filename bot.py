@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -128,7 +129,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.2.1-youmax"
+VERSION = "2.2.2-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1092,18 +1093,43 @@ class VideoBot:
 
         Раньше каждые 7% уходило новое сообщение — чат забивался десятком
         строк. Теперь это одна плашка, которая просто меняет текст.
+        Отрицательное значение — сигнал «началась новая попытка»: сбрасываем
+        шкалу и показываем, что бот пробует другой источник, а не завис.
         """
-        state: dict[str, Any] = {"percent": -1.0, "at": 0.0, "message_id": message_id}
+        state: dict[str, Any] = {
+            "percent": -1.0, "at": 0.0, "message_id": message_id, "attempt": 0,
+        }
+
+        def force(text: str) -> None:
+            state["at"] = time.monotonic()
+            self._spawn(self._render_progress(target, state, text))
 
         def report(percent: float) -> None:
+            if percent < 0:
+                state["attempt"] += 1
+                state["percent"] = -1.0
+                if state["attempt"] == 1:
+                    return  # первая попытка и так показана в стартовом сообщении
+                force(f"🔄 Скачиваю {label}: пробую другой источник…")
+                return
             now = time.monotonic()
+            suffix = f" · попытка {state['attempt']}" if state["attempt"] > 1 else ""
+            if percent + 1.0 < state["percent"]:
+                # Прогресс пошёл назад (новый файл/фрагмент) — показываем сразу.
+                state["percent"] = percent
+                force(f"⬇️ Скачиваю {label}: {percent:.0f}%{suffix}")
+                return
             if now - state["at"] < PROGRESS_INTERVAL:
                 return
             if percent < 99.5 and percent - state["percent"] < PROGRESS_STEP:
                 return
             state["percent"] = percent
             state["at"] = now
-            self._spawn(self._render_progress(target, state, f"⬇️ Скачиваю {label}: {percent:.0f}%"))
+            self._spawn(
+                self._render_progress(
+                    target, state, f"⬇️ Скачиваю {label}: {percent:.0f}%{suffix}",
+                )
+            )
 
         return report
 
@@ -1917,6 +1943,10 @@ def main() -> None:
         elif args.subscribe:
             asyncio.run(subscribe(settings, args.subscribe))
         elif args.webhook:
+            # server.py делает `import bot`: подменяем модуль на запущенный
+            # __main__, иначе у него будут свои LOG_LINES/RECENT и /debug/yt
+            # останется пустым, а настройки логирования — в другом месте.
+            sys.modules.setdefault("bot", sys.modules[__name__])
             from server import run_webhook
 
             asyncio.run(run_webhook(settings))

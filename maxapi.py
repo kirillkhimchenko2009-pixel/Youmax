@@ -342,7 +342,11 @@ class MaxClient:
         if not upload_url:
             raise MaxApiError(0, f"Нет url для загрузки: {info}")
         with path.open("rb") as stream:
-            response = await self._http.post(upload_url, files={"data": (path.name, stream, mime)})
+            response = await self._http.post(
+                upload_url,
+                files={"data": (path.name, stream, mime)},
+                timeout=httpx.Timeout(60.0, read=300.0, write=300.0),
+            )
         if response.status_code >= 400:
             raise MaxApiError(response.status_code, response.text[:500])
         token = info.get("token") or _extract_token(response)

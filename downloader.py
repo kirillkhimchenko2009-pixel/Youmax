@@ -72,6 +72,8 @@ def _parse_seconds(value: str) -> float:
 
 LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
+# Если процент не меняется дольше этого времени — считаем загрузку зависшей.
+STALL_TIMEOUT = 90.0
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".ogg", ".wav"}
 MAX_VIDEO_MB = 240
 
@@ -1317,11 +1319,17 @@ class YtDlp:
                 except (BlockedError, SourceUnavailable) as exc:
                     if isinstance(exc, FinalError):
                         raise
+                    stalled = (
+                        "завис" in str(getattr(exc, "user_message", "") or "")
+                        or "завис" in str(getattr(exc, "details", "") or "")
+                    )
                     if isinstance(exc, BlockedError):
                         blocked_here = True
                     # «Не бот» или временная странность клиента: пробуем
                     # другой клиент/cookies на этом же маршруте, затем
-                    # следующий адрес.
+                    # следующий адрес. Но если загрузка зависла/встала на
+                    # месте — смена player-клиента не поможет, сразу к
+                    # следующему маршруту, чтобы не держать плашку 39% минутами.
                     last = exc
                     log.info(
                         "Маршрут %s не сработал (%s): %s",
@@ -1329,6 +1337,8 @@ class YtDlp:
                     )
                     for leftover in dest.glob("*"):
                         leftover.unlink(missing_ok=True)
+                    if stalled:
+                        break
                     # Как в Borodutch/VideoDownloadBot: если yt-dlp не нашёл
                     # выбранный формат, пробуем mweb с готовым форматом 18
                     # (360p mp4 со звуком), затем best.
@@ -1371,6 +1381,8 @@ class YtDlp:
             and detect_source(url) == "youtube"
         ):
             log.info("YouTube заблокировал все клиенты — пробую Invidious")
+            if progress:
+                progress(-1.0)
             try:
                 path = await self._invidious_download(
                     url, dest, height=height, max_bytes=max_bytes,
@@ -1408,6 +1420,8 @@ class YtDlp:
     ) -> Path:
         cookie_copy = self._cookie_copy() if use_cookies else None
         process = None
+        if progress:
+            progress(-1.0)  # новая попытка — сбрасываем шкалу на плашке
         try:
             args = [
                 *self._base_args(
@@ -1438,6 +1452,8 @@ class YtDlp:
             )
             assert process.stdout is not None
             tail: list[str] = []
+            last_percent = -1.0
+            progress_at = time.monotonic()
             while True:
                 # Во время склейки/ремукса ffmpeg молчит долго — это не
                 # зависание. До и во время загрузки прогресс идёт постоянно,
@@ -1465,7 +1481,19 @@ class YtDlp:
                     del tail[:-20]
                 match = PERCENT_RE.search(line)
                 if match and progress:
-                    progress(float(match.group(1).replace(",", ".")))
+                    value = float(match.group(1).replace(",", "."))
+                    if last_percent < 0 or value - last_percent >= 0.5:
+                        last_percent = value
+                        progress_at = time.monotonic()
+                    progress(value)
+                if last_percent >= 0 and time.monotonic() - progress_at > STALL_TIMEOUT:
+                    process.kill()
+                    await process.wait()
+                    raise SourceUnavailable(
+                        "yt-dlp завис",
+                        f"загрузка стоит на {last_percent:.0f}% "
+                        f"{int(STALL_TIMEOUT)} с: " + " | ".join(tail[-3:]),
+                    )
             code = await process.wait()
         except asyncio.CancelledError:
             if process is not None:

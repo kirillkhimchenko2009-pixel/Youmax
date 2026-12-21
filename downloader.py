@@ -503,7 +503,16 @@ class YtDlp:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
-                    stdout, stderr = await process.communicate()
+                    try:
+                        stdout, stderr = await asyncio.wait_for(
+                            process.communicate(), timeout=30,
+                        )
+                    except asyncio.TimeoutError:
+                        process.kill()
+                        await process.communicate()
+                        last = SourceUnavailable("yt-dlp не ответил за 30 с")
+                        log.info("yt-dlp завис (%s, %s) — пробую дальше", route or "прямо", mode)
+                        break
                 finally:
                     self._drop_cookie_copy(cookie_copy)
                 if process.returncode == 0:
@@ -1344,12 +1353,17 @@ class YtDlp:
                                 leftover.unlink(missing_ok=True)
             if (
                 route is not None and route == self.proxy
-                and isinstance(last, BlockedError)
+                and isinstance(last, (BlockedError, SourceUnavailable))
+                and (
+                    isinstance(last, BlockedError)
+                    or "завис" in str(getattr(last, "details", "") or "")
+                    or "завис" in str(getattr(last, "user_message", "") or "")
+                )
                 and detect_source(url) == "youtube"
             ):
-                # WARP уже упёрся в проверку «не бот»: не тратим время на
-                # прямой адрес Render, сразу идём в Invidious.
-                log.info("WARP-маршрут заблокирован — сразу пробую Invidious")
+                # WARP уже упёрся в проверку «не бот» или завис: не тратим
+                # время на прямой адрес Render, сразу идём в Invidious.
+                log.info("WARP-маршрут не сработал — сразу пробую Invidious")
                 break
         if (
             isinstance(last, SourceUnavailable)
@@ -1425,7 +1439,14 @@ class YtDlp:
             assert process.stdout is not None
             tail: list[str] = []
             while True:
-                raw = await process.stdout.readline()
+                try:
+                    raw = await asyncio.wait_for(process.stdout.readline(), timeout=25.0)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+                    raise SourceUnavailable(
+                        "yt-dlp завис", "нет вывода 25 с: " + " | ".join(tail[-4:]),
+                    )
                 if not raw:
                     break
                 line = raw.decode("utf-8", "replace").strip()

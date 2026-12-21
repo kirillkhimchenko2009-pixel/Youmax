@@ -51,6 +51,16 @@ log = logging.getLogger("maxbot")
 # /debug/yt?probe=recent: видно, что именно прислал пользователь и на чём
 # упал yt-dlp. Секреты сюда не попадают.
 RECENT: deque[dict[str, object]] = deque(maxlen=12)
+# Последние строки лога для /debug/yt (без доступа к панели Render).
+LOG_LINES: deque[str] = deque(maxlen=80)
+
+
+class BufferHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            LOG_LINES.append(self.format(record)[:320])
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def record_event(kind: str, url: str = "", exc: BaseException | None = None, **extra: object) -> None:
@@ -90,7 +100,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.13-youmax"
+VERSION = "2.1.14-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1638,6 +1648,7 @@ async def run_webhook(settings: Settings) -> None:
             "proxy_pool_len": len(getattr(ytdlp, "proxy_pool", ()) or ()),
             "warp": warp_egress.status(),
             "pot": pot_provider.status(),
+            "logs": list(LOG_LINES)[-40:],
         }
         probe = request.query.get("probe") or ""
         if probe == "warp":
@@ -1761,7 +1772,7 @@ async def run_webhook(settings: Settings) -> None:
                                     f"https://www.youtube.com/watch?v={vid}",
                                     work, height=240, max_bytes=50 * 1024 * 1024, audio_only=False,
                                 ),
-                                timeout=150,
+                                timeout=115,
                             )
                             result.update(
                                 ok=True, size=path.stat().st_size, name=path.name,
@@ -1894,6 +1905,12 @@ def main() -> None:
     parser.add_argument("--subscribe", metavar="URL", help="подписать бота на вебхук по адресу URL")
     args = parser.parse_args()
     handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        buffer_handler = BufferHandler()
+        buffer_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        handlers.append(buffer_handler)
+    except Exception:  # noqa: BLE001
+        pass
     # Дублируем в файл: бот работает в фоне, и без лога не видно, что он делает.
     try:
         handlers.append(logging.FileHandler(Path(__file__).with_name("bot.log"), encoding="utf-8"))

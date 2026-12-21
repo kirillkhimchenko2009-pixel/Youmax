@@ -321,9 +321,14 @@ class YtDlp:
         # YouTube не отдаёт микс. Ставит bot.py при создании клиента.
         self.last_fallback_error = ""
         self.search_fallback: Callable[[str], str | None] | None = None
-        # Маршрут, который сработал последним, и время его «поверки».
+        # Последний успешный маршрут и время его «поверки».
         self._good_route: str | None = None
         self._good_route_at: float = 0.0
+        # Автовыбор быстрого маршрута: замеряем скорость direct vs proxy раз в 30 минут.
+        self._prefer_direct = False
+        self._speed_checked_at = 0.0
+        self._direct_blocked_until = 0.0
+        self._speed_lock = asyncio.Lock()
         # Режим последнего успешного запуска — для диагностики /debug/yt.
         self.last_mode = ""
         # Адрес Invidious, который сработал последним, и время проверки.
@@ -337,7 +342,17 @@ class YtDlp:
         одного адреса мало: первый прошедший маршрут запоминаем на 10 минут,
         чтобы не перебирать заново на каждом ролике.
         """
-        routes: list[str | None] = [self.proxy, *self.proxy_pool, None]
+        if self.proxy and self.proxy_pool:
+            routes = [self.proxy, *self.proxy_pool, None]
+        elif self.proxy:
+            routes = [self.proxy, None]
+        else:
+            routes = [None]
+        direct_blocked = time.monotonic() < self._direct_blocked_until
+        if self._prefer_direct and not direct_blocked:
+            routes = [None, *[item for item in routes if item is not None]]
+        elif direct_blocked:
+            routes = [item for item in routes if item is not None] + [None]
         ordered: list[str | None] = []
         for item in routes:
             if item not in ordered:
@@ -346,6 +361,33 @@ class YtDlp:
             ordered.remove(self._good_route)
             ordered.insert(0, self._good_route)
         return ordered
+
+    async def _ensure_route_pref(self) -> None:
+        """Раз в 30 минут замерить скорость прямого маршрута и WARP."""
+        if not self.proxy or time.monotonic() - self._speed_checked_at < 1800:
+            return
+        async with self._speed_lock:
+            if time.monotonic() - self._speed_checked_at < 1800:
+                return
+            self._speed_checked_at = time.monotonic()
+            try:
+                results = await self.speed_probe()
+            except Exception:  # noqa: BLE001
+                return
+            by_route = {str(item.get("route")): item for item in results}
+            direct = by_route.get("direct") or {}
+            proxy = by_route.get("proxy") or {}
+            direct_mbps = float(direct.get("mbps") or 0)
+            proxy_mbps = float(proxy.get("mbps") or 0)
+            if direct.get("ok") and (not proxy.get("ok") or direct_mbps >= proxy_mbps * 1.15):
+                self._prefer_direct = True
+            else:
+                self._prefer_direct = False
+            log.info(
+                "Скорость маршрутов: direct %.2f МБ/с, proxy %.2f МБ/с — выбираю %s",
+                direct_mbps, proxy_mbps,
+                "прямой" if self._prefer_direct else "прокси",
+            )
 
     def _cookie_copy(self) -> Path | None:
         """Отдельная копия cookies.txt для одного запуска yt-dlp.
@@ -488,6 +530,7 @@ class YtDlp:
         только когда не прошёл ни один маршрут, причём последнюю, самую
         содержательную.
         """
+        await self._ensure_route_pref()
         last: DownloadError | None = None
         for route in self._routes():
             blocked_here = False
@@ -530,6 +573,10 @@ class YtDlp:
                         self._good_route_at = time.monotonic()
                     return stdout
                 last = self._error(stderr.decode("utf-8", "replace"))
+                if route is None and not isinstance(last, FinalError):
+                    # Прямой маршрут не прошёл (блок/сеть) — 30 минут не пробуем
+                    # его первым, но внутри этого маршрута ещё успеем попробовать cookies.
+                    self._direct_blocked_until = time.monotonic() + 1800
                 if isinstance(last, NetworkError):
                     # Сеть не работает на этом маршруте — другие режимы
                     # не помогут, сразу переходим к следующему адресу.
@@ -1303,6 +1350,7 @@ class YtDlp:
         section — («1:30», «2:00»): качаем только этот кусок (--download-sections),
         фрагменты обычно в 10–100 раз меньше целого ролика.
         """
+        await self._ensure_route_pref()
         dest.mkdir(parents=True, exist_ok=True)
         last: DownloadError | None = None
         for route in self._routes():
@@ -1342,6 +1390,9 @@ class YtDlp:
                     )
                     for leftover in dest.glob("*"):
                         leftover.unlink(missing_ok=True)
+                    if route is None and not isinstance(exc, FinalError):
+                        # Прямой маршрут не сработал — 30 минут сразу идём через WARP.
+                        self._direct_blocked_until = time.monotonic() + 1800
                     if stalled:
                         break
                     # Как в Borodutch/VideoDownloadBot: если yt-dlp не нашёл

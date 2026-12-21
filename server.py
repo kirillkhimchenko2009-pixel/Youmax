@@ -15,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import bot as bot_module
 import keepalive
@@ -161,14 +162,37 @@ async def run_webhook(settings: Settings) -> None:
                     "POST", "/uploads", params={"type": "file"},
                 )
                 keys = sorted(str(key) for key in upload_info.keys())
-                work.write_bytes(b"\0" * (1024 * 1024))
+                upload_url = str(upload_info.get("url") or "")
+                parsed = urlparse(upload_url)
+                raw_mb = request.query.get("mb") or "1"
+                try:
+                    size_mb = max(1, min(8, int(raw_mb)))
+                except ValueError:
+                    size_mb = 1
+                work.write_bytes(b"\0" * (size_mb * 1024 * 1024))
+                extra: dict[str, object] = {}
+                if upload_url:
+                    try:
+                        options = await bot._api._http.request(
+                            "OPTIONS", upload_url, timeout=10,
+                        )
+                        extra["upload_options"] = options.status_code
+                        extra["upload_headers"] = {
+                            key: options.headers[key]
+                            for key in ("allow", "accept-ranges", "access-control-allow-methods")
+                            if key in options.headers
+                        }
+                    except Exception as exc:  # noqa: BLE001
+                        extra["upload_options_error"] = type(exc).__name__
                 started = time.monotonic()
                 await bot._api.upload("file", work, "application/octet-stream")
                 elapsed = max(0.001, time.monotonic() - started)
                 return web.json_response({
                     **info, "probe": "uploadspeed", "ok": True,
-                    "upload_keys": keys, "seconds": round(elapsed, 2),
-                    "mbps": round(1.0 / elapsed, 2),
+                    "upload_keys": keys, "upload_host": parsed.netloc,
+                    "upload_path": parsed.path, "mb": size_mb,
+                    "seconds": round(elapsed, 2),
+                    "mbps": round(size_mb / elapsed, 2), **extra,
                 })
             except Exception as exc:  # noqa: BLE001
                 return web.json_response({

@@ -858,20 +858,17 @@ class YtDlp:
             raise SourceUnavailable("Не удалось определить ID ролика YouTube.")
         last_exc: Exception | None = None
         errors: list[str] = []
-        bases = await self._invidious_bases()
-        ordered: list[str] = []
+        # Сначала самый проверенный инстанс и закэшированный рабочий — без
+        # долгого запроса списка инстансов (он сам по себе иногда висит).
+        first: list[str] = []
         if self._invidious_base and time.monotonic() - self._invidious_at < INVIDIOUS_TTL:
-            ordered.append(self._invidious_base)
-        for base in [*bases, INVIDIOUS_FALLBACK_BASE]:
-            if base not in ordered:
-                ordered.append(base)
-        # local=true отдаёт потоки через сам инстанс — только они стабильно
-        # качаются с чужих IP; local=false (ссылки на googlevideo) часто 403.
+            first.append(self._invidious_base)
+        if INVIDIOUS_FALLBACK_BASE not in first:
+            first.append(INVIDIOUS_FALLBACK_BASE)
         started = time.monotonic()
-        for base in ordered[:6]:
-            if time.monotonic() - started > 95:
-                errors.append("таймаут перебора инстансов")
-                break
+        tried: list[str] = []
+
+        async def attempt(base: str) -> Path:
             try:
                 data = await self._invidious_fetch_from(
                     base, f"/api/v1/videos/{video_id}", {"local": "true"},
@@ -879,28 +876,60 @@ class YtDlp:
                 formats = self._pick_invidious_formats(data, height, audio_only)
                 if not formats:
                     raise SourceUnavailable("Резервный источник не отдал форматы.")
-                result = await self._fetch_invidious_formats(
+                return await self._fetch_invidious_formats(
                     video_id, formats, dest, max_bytes=max_bytes,
                     audio_only=audio_only, progress=progress, section=section,
                 )
-                self._invidious_base = base
-                self._invidious_at = time.monotonic()
-                self.last_mode = "invidious+proxy"
-                log.info("Скачано %s (режим %s, %s)", result.name, self.last_mode, base)
-                return result
             except asyncio.CancelledError:
                 raise
             except TooLarge:
                 for leftover in dest.glob("*"):
                     leftover.unlink(missing_ok=True)
                 raise
+            except Exception:
+                for leftover in dest.glob("*"):
+                    leftover.unlink(missing_ok=True)
+                raise
+
+        async def run(base: str) -> Path | None:
+            nonlocal last_exc
+            if base in tried:
+                return None
+            tried.append(base)
+            try:
+                result = await attempt(base)
+            except TooLarge:
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 detail = str(getattr(exc, "details", "") or getattr(exc, "user_message", exc))
                 errors.append(f"{base.split('//', 1)[-1]}: {detail[:90]}")
                 log.info("Invidious (%s) не сработал: %s", base, detail[:140])
-                for leftover in dest.glob("*"):
-                    leftover.unlink(missing_ok=True)
+                return None
+            self._invidious_base = base
+            self._invidious_at = time.monotonic()
+            self.last_mode = "invidious+proxy"
+            log.info("Скачано %s (режим %s, %s)", result.name, self.last_mode, base)
+            return result
+
+        # local=true отдаёт потоки через сам инстанс — только они стабильно
+        # качаются с чужих IP; local=false (ссылки на googlevideo) часто 403.
+        for base in first:
+            result = await run(base)
+            if result is not None:
+                return result
+        if time.monotonic() - started < 60:
+            try:
+                extra = await asyncio.wait_for(self._invidious_bases(), timeout=8)
+            except Exception:  # noqa: BLE001
+                extra = []
+            for base in extra:
+                if time.monotonic() - started > 150:
+                    errors.append("таймаут перебора инстансов")
+                    break
+                result = await run(base)
+                if result is not None:
+                    return result
         if isinstance(last_exc, TooLarge):
             raise last_exc
         raise SourceUnavailable(

@@ -25,3 +25,5 @@ services:
         value: INFO
       - key: WARP_AUTO
         value: "1"           # YouTube через Cloudflare WARP (usque) на Render
+      - key: POT_AUTO
+        value: "1"           # локальный PO Token (bgutil) для yt-dlp

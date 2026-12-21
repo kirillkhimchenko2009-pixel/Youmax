@@ -86,6 +86,8 @@ python bot.py --check        # проверить токен
 | `WORK_DIR` | Временная папка для файлов | `tmp` |
 | `YTDLP_BIN` | Путь к yt-dlp | `yt-dlp` |
 | `YTDLP_PROXY` | Прокси для yt-dlp, напр. `http://127.0.0.1:10809` | — |
+| `WARP_AUTO` | Автопрокси Cloudflare WARP (`0` — выключить; по умолчанию включён на Render) | `1` |
+| `POT_AUTO` | Локальный PO Token провайдер bgutil (`0` — выключить) | `1` |
 | `COOKIES_FILE` | Запасные cookies YouTube (`cookies.txt`) — подключаются, только если анонимный запрос упёрся в проверку «не бот» | — |
 | `LOG_LEVEL` | `DEBUG` / `INFO` / `WARNING` | `INFO` |
 | `WEBHOOK_PATH` | Путь, на который MAX шлёт события | `/webhook` |
@@ -121,9 +123,16 @@ python bot.py --webhook
 
 Бот использует официальный [yt-dlp](https://github.com/yt-dlp/yt-dlp). По текущей документации yt-dlp для полноценного YouTube extraction нужны компонент [yt-dlp-ejs](https://github.com/yt-dlp/ejs) и JavaScript runtime. В сборке Render они ставятся автоматически (EJS через `yt-dlp[default]`, runtime Deno — `deno_bootstrap.py` ставит его в `.deno`, а `start.sh` добавляет в PATH и при необходимости доустанавливает при старте). Для склейки видео+аудио и MP3 в `requirements.txt` добавлен `imageio-ffmpeg`, поэтому системный ffmpeg на хостинге не требуется. Это позволяет yt-dlp выполнять меняющиеся JavaScript-проверки YouTube, но не отменяет блокировки IP дата-центров или требования аккаунта.
 
-YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». На практике на Render ошибку вызывали два фактора: 429 на HTML-странице `watch` (обойдено `youtube:player_skip=webpage` — yt-dlp берёт данные через API) и протухшие cookies из браузера: с ними YouTube считал сессию невалидной и включал проверку «не бот». Поэтому бот **сначала всегда пробует анонимный запрос без cookies**, и только при ошибке проверки повторяет запрос с cookies (если они настроены). Свежие анонимные запросы с IP Render работают быстрее и стабильнее.
+YouTube может ограничивать запросы с серверных IP и показывать «Sign in to confirm you're not a bot». На практике на Render ошибку вызывали два фактора: 429 на HTML-странице `watch` (обойдено `youtube:player_skip=webpage` — yt-dlp берёт данные через API) и протухшие cookies из браузера: с ними YouTube считал сессию невалидной и включал проверку «не бот». Поэтому бот **сначала всегда пробует анонимный запрос без cookies**, и только при ошибке проверки повторяет запрос с cookies — причём лишь если в них есть признак входа `LOGIN_INFO` (анонимный экспорт только провоцирует проверку).
 
-Часть роликов IP Render всё равно закрывает проверкой «не бот» даже без cookies — это ограничение адреса хостинга, cookies и другой open-source downloader его не гарантированно обходят; поможет только принимаемый YouTube прокси (`YTDLP_PROXY` / `YTDLP_PROXY_POOL`). Обновляйте yt-dlp: изменения на сайте могут ломать старые версии.
+В декабре 2026 рабочий рецепт у открытых ботов (reclip-installer, waqqad-transcriber, Borodutch/VideoDownloadBot) такой: **Cloudflare WARP + PO Token (bgutil) + Deno/yt-dlp-ejs + клиенты `tv_samsung`/`visionos`/`tv_downgraded`/`web_embedded`/`mweb`/`android_vr`**. В Youmax это уже включено:
+
+- `warp_egress.py` поднимает локальный WARP-прокси (`usque`, режим `http/2`), YouTube видит не IP Render, а адрес Cloudflare;
+- `pot_provider.py` скачивает один Rust-бинарник `bgutil-pot` и Python-плагин, поднимает провайдер на `127.0.0.1:4416` — без Node.js и без лишней памяти; yt-dlp получает токен автоматически;
+- `downloader.py` передаёт `--plugin-dirs` и `youtubepot-bgutilhttp:base_url`, а клиенты перебираются от клиентов yt-dlp по умолчанию к запасным;
+- если YouTube всё равно блокирует все клиенты, бот скачивает ролик через резервный Invidious (`local=true`, поток идёт через сам инстанс).
+
+Часть роликов IP Render всё равно закрывает проверкой «не бот» — это ограничение адреса хостинга, и PO Token не обходит блокировку именно IP. Тогда помогает только принимаемый YouTube прокси (`YTDLP_PROXY`, лучше резидентный) или свежие cookies вошедшего аккаунта. Обновляйте yt-dlp: изменения на сайте могут ломать старые версии.
 
 ### Cookies для хостинга (Render)
 

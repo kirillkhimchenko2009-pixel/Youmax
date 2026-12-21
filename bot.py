@@ -45,6 +45,34 @@ from store import Store, default_db_path
 
 from catalog import CATEGORY_TITLES, Catalog
 
+import keepalive
+from models import FeedContext, Session
+from recommend import FEED_PAGE_SIZE, collect_personal
+from ui import (
+    COVER_CAPTION_LIMIT,
+    TEXT_LIMIT,
+    _mime_for,
+    _short_button,
+    build_caption,
+    build_card,
+    cover_attachment,
+    cover_caption,
+    cover_urls,
+    estimated_size_mb,
+    find_keyboard,
+    fit_lines,
+    hint_keyboard,
+    human_duration,
+    human_views,
+    original_url,
+    pick_heights,
+    resolve_target,
+    safe_url,
+    start_text,
+    watch_url,
+    youtube_video_id,
+)
+
 log = logging.getLogger("maxbot")
 
 # Последние действия с YouTube (до 12 записей) — только для диагностики
@@ -100,7 +128,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.2.0-youmax"
+VERSION = "2.2.1-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -262,303 +290,6 @@ def _materialize_cookies(work_dir: Path) -> str | None:
     except Exception as exc:  # noqa: BLE001
         log.error("Не удалось разобрать COOKIES_BASE64 (env %d симв.): %s", len(raw or ""), exc)
         return None
-
-
-# --- форматирование -------------------------------------------------------
-
-
-def human_duration(seconds: int | None) -> str:
-    total = int(seconds or 0)
-    if total <= 0:
-        return ""
-    hours, remainder = divmod(total, 3600)
-    minutes, secs = divmod(remainder, 60)
-    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
-
-
-def human_views(count: int | None) -> str:
-    if not count:
-        return ""
-    if count >= 1_000_000_000:
-        return f"{count / 1_000_000_000:.1f} млрд просмотров"
-    if count >= 1_000_000:
-        return f"{count / 1_000_000:.1f} млн просмотров"
-    if count >= 1_000:
-        return f"{count / 1_000:.0f} тыс. просмотров"
-    return f"{count} просмотров"
-
-
-def pick_heights(heights: Sequence[int], limit: int = 4) -> list[int]:
-    suitable = sorted({int(item) for item in heights if 240 <= int(item) <= 1440}, reverse=True)
-    return suitable[:limit]
-
-
-def youtube_video_id(url: str) -> str | None:
-    """ID ролика YouTube из любой формы ссылки: watch, youtu.be, shorts, embed, live."""
-    if detect_source(url) != "youtube":
-        return None
-    parsed = urlparse(url if "://" in url else f"https://{url}")
-    host = (parsed.hostname or "").lower()
-    if host.endswith("youtu.be"):
-        candidate = parsed.path.strip("/").split("/")[0]
-        return candidate or None
-    query_id = (parse_qs(parsed.query).get("v") or [""])[0]
-    if query_id:
-        return query_id
-    parts = [part for part in parsed.path.split("/") if part]
-    # /shorts/<id>, /embed/<id>, /live/<id>, /v/<id>
-    if len(parts) >= 2 and parts[0] in {"shorts", "embed", "live", "v"}:
-        return parts[1]
-    return None
-
-
-def watch_url(session: "Session") -> str:
-    """Страница просмотра для кнопки «Смотреть»: у YouTube — канонический watch?v=…"""
-    info = session.info
-    if info.source == "youtube":
-        video_id = youtube_video_id(info.webpage_url or session.url)
-        if video_id:
-            return f"https://www.youtube.com/watch?v={video_id}"
-    return info.webpage_url or session.url
-
-
-def original_url(session: "Session") -> str:
-    """«Оригинал» — ровно та ссылка, которую прислал пользователь."""
-    return session.url
-
-
-def cover_urls(info: MediaInfo) -> list[str]:
-    """Варианты обложки от самого крупного к запасным.
-
-    yt-dlp уже отдаёт лучший найденный вариант (thumbnail, см. pick_thumbnail),
-    но у YouTube известны прямые адреса по ID ролика: maxresdefault — 1280×720
-    (у части роликов 1920×1080). Если maxres у ролика нет, YouTube вернёт 404
-    и бот попробует следующий вариант. Крупный вариант от yt-dlp ставим первым,
-    если он больше maxresdefault.
-    """
-    urls: list[str] = []
-    video_id = youtube_video_id(info.webpage_url or info.url)
-    maxres = YT_THUMB_MAX.format(video_id=video_id) if video_id else None
-    # 1280×720 — площадь maxresdefault; если yt-dlp нашёл вариант крупнее, он идёт первым.
-    if info.thumbnail and info.thumbnail_area > 1280 * 720:
-        urls.append(info.thumbnail)
-    if maxres:
-        urls.append(maxres)
-    if info.thumbnail:
-        urls.append(info.thumbnail)
-    if video_id:
-        urls.extend(template.format(video_id=video_id) for template in YT_THUMB_FALLBACKS)
-    # Убираем дубликаты, сохраняя порядок.
-    return list(dict.fromkeys(urls))
-
-
-def cover_caption(session: "Session") -> str:
-    """Короткая подпись к обложке: название и канал."""
-    info = session.info
-    parts = [f"<b>{html.escape(info.title)}</b>"]
-    if info.uploader:
-        parts.append(html.escape(info.uploader))
-    return fit_lines(parts, COVER_CAPTION_LIMIT)
-
-
-def cover_attachment(url: str) -> dict[str, Any]:
-    """Вложение-картинка по ссылке: MAX сам скачает её по payload.url."""
-    return {"type": "image", "payload": {"url": url}}
-
-
-def start_text(max_mb: int) -> str:
-    return (
-        "<b>Youmax</b>\n"
-        "YouTube в MAX: смотреть, скачивать и находить видео прямо в чате.\n\n"
-        "Выберите раздел ниже или просто пришлите ссылку/название."
-    )
-
-
-def hint_keyboard() -> list[list[dict[str, Any]]]:
-    """Главное меню: три понятных раздела, без россыпи кнопок."""
-    return [
-        [{"type": "callback", "text": "▶ Смотреть", "payload": "foryou"}],
-        [
-            {"type": "callback", "text": "🔎 Найти", "payload": "find"},
-            {"type": "callback", "text": "📚 Моё", "payload": "library"},
-        ],
-    ]
-
-
-def find_keyboard() -> list[list[dict[str, Any]]]:
-    return [
-        [
-            {"type": "callback", "text": "🔥 Тренды", "payload": "goto|trend|all|1"},
-            {"type": "callback", "text": "⚡ Shorts", "payload": "shorts"},
-        ],
-        [{"type": "callback", "text": "🔍 Поиск по названию", "payload": "search"}],
-        [{"type": "callback", "text": "🏠 Меню", "payload": "home"}],
-    ]
-
-
-def _short_button(text: str, limit: int = 38) -> str:
-    text = " ".join(str(text or "").split())
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1].rstrip(" .,:;—–-") + "…"
-
-
-def estimated_size_mb(info: MediaInfo, height: int) -> int:
-    """Та же грубая оценка, что и в MediaInfo, но для конкретного качества."""
-    if not info.duration:
-        return 0
-    bitrate = 1.5 if height >= 1080 else 1.0 if height >= 720 else 0.6 if height >= 480 else 0.35
-    return int(info.duration * bitrate * 1024 * 1024 / 8 / 1024 / 1024)
-
-
-def build_card(
-    session: "Session",
-    limit_mb: int = 240,
-    *,
-    liked: bool = False,
-    saved: bool = False,
-    back: str = "home",
-) -> tuple[str, list[list[dict[str, Any]]]]:
-    """Текст карточки и простая клавиатура: одно главное действие.
-
-    Обложка, текст и кнопки уходят одним сообщением. Всё остальное
-    (качества, комментарии, канал, похожие) спрятано в «Скачать» и «Ещё»,
-    чтобы не теряться в девяти кнопках.
-    """
-    info = session.info
-    lines = [f"<b>{html.escape(info.title)}</b>"]
-    meta = [
-        html.escape(value)
-        for value in (info.uploader, human_duration(info.duration), human_views(info.view_count))
-        if value
-    ]
-    if meta:
-        lines.append(" · ".join(meta))
-    if info.is_live:
-        lines.append("🔴 Прямой эфир")
-    elif info.will_be_too_large(limit_mb):
-        lines.append(f"⚠️ Длинный ролик: высокое качество может не влезть в {limit_mb} МБ")
-
-    like_text = "💔 Убрать из избранного" if liked else "❤ В избранное"
-    save_text = "✅ В «Позже»" if saved else "💾 Позже"
-    rows: list[list[dict[str, Any]]] = [
-        [
-            {"type": "callback", "text": "▶ Смотреть", "payload": f"watch|{session.sid}"},
-            {"type": "callback", "text": "⬇ Скачать", "payload": f"quality|{session.sid}"},
-        ],
-        [
-            {"type": "callback", "text": "🎵 MP3", "payload": f"au|{session.sid}"},
-            {"type": "callback", "text": like_text, "payload": f"like|{session.sid}"},
-            {"type": "callback", "text": save_text, "payload": f"later|{session.sid}"},
-        ],
-        [
-            {"type": "callback", "text": "← Назад", "payload": f"goto|{back}"},
-            {"type": "callback", "text": "⋯ Ещё", "payload": f"more|{session.sid}"},
-            {"type": "callback", "text": "🏠 Меню", "payload": "home"},
-        ],
-    ]
-    return fit_lines(lines), rows
-
-
-def build_caption(session: "Session") -> str:
-    info = session.info
-    meta = [value for value in (info.uploader, human_duration(info.duration)) if value]
-    caption = f"<b>{html.escape(info.title)}</b>"
-    if meta:
-        caption += "\n" + html.escape(" · ".join(meta))
-    return caption[:TEXT_LIMIT]
-
-
-def _mime_for(path: "Path", audio: bool) -> str:
-    """MIME по расширению: MAX принимает file с любым типом, но лучше точный."""
-    if audio:
-        return "audio/mpeg"
-    suffix = path.suffix.lower()
-    return {
-        ".mp4": "video/mp4",
-        ".m4v": "video/mp4",
-        ".mkv": "video/x-matroska",
-        ".webm": "video/webm",
-        ".mov": "video/quicktime",
-        ".avi": "video/x-msvideo",
-    }.get(suffix, "application/octet-stream")
-
-
-def _cut_html(text: str, limit: int) -> str:
-    """Обрезает текст, не разрывая HTML-теги и сущности.
-
-    Простая обрезка по символам может оставить на конце «<i>» или «&quo» —
-    MAX такое не переварит. Поэтому режем по последней закрытой метке
-    и отбрасываем хвост, если это незакрытая сущность.
-    """
-    if limit <= 0:
-        return ""
-    if len(text) <= limit:
-        return text
-    head = text[:limit]
-    # Убираем незакрытый тег в конце (например «<a href="https://ex...»).
-    head = re.sub(r"<[^<>]*$", "", head)
-    # Убираем незакрытую HTML-сущность («&quot» вместо «&quot;»).
-    head = re.sub(r"&[a-zA-Z#0-9]*$", "", head)
-    return head
-
-
-def safe_url(url: str) -> str:
-    """Адрес для атрибута href: только http(s) и без символов, рвущих HTML."""
-    cleaned = (url or "").strip().replace('"', "%22").replace("<", "%3C").replace(">", "%3E")
-    return cleaned if cleaned.startswith(("http://", "https://")) else ""
-
-
-def fit_lines(lines: Sequence[str], limit: int = TEXT_LIMIT) -> str:
-    """Склеивает строки в текст не длиннее limit, не разрывая HTML-теги.
-
-    Обрезка идёт по границам строк, поэтому теги внутри каждой строки
-    остаются целыми; слишком длинная одиночная строка обрезается аккуратно,
-    до последней закрытой метки.
-    """
-    kept: list[str] = []
-    used = 0
-    for line in lines:
-        extra = len(line) + (1 if kept else 0)
-        if used + extra > limit:
-            room = limit - used - (1 if kept else 0)
-            if room > 0:
-                kept.append(_cut_html(line, room))
-            break
-        kept.append(line)
-        used += extra
-    return "\n".join(kept)
-
-
-def resolve_target(message: Mapping[str, Any]) -> dict[str, int]:
-    """Куда отвечать: chat_id для чатов и каналов, user_id для диалога."""
-    recipient = message.get("recipient") or {}
-    if recipient.get("chat_id") is not None:
-        return {"chat_id": int(recipient["chat_id"])}
-    if recipient.get("user_id") is not None:
-        return {"user_id": int(recipient["user_id"])}
-    sender = message.get("sender") or {}
-    return {"user_id": int(sender.get("user_id") or 0)}
-
-
-@dataclass
-class Session:
-    sid: str
-    url: str
-    info: MediaInfo
-    created: float
-
-
-@dataclass
-class FeedContext:
-    """Сохранённая лента — чтобы «← Назад» возвращал именно к ней."""
-    items: list[MediaInfo]
-    title: str
-    back: str = "home"
-    footer: list[list[dict[str, Any]]] | None = None
-    chips: tuple[str, ...] = ()
-    active_chip: str = ""
-    reasons: list[str] = field(default_factory=list)
 
 
 # --- бот ------------------------------------------------------------------
@@ -1800,115 +1531,13 @@ class VideoBot:
 
     # --- персональная лента -------------------------------------------------
 
-    async def _collect_personal(self, user_id: int) -> tuple[list[MediaInfo], list[str]]:
-        """Собрать ленту «Для вас» из подписок, интересов и недавних запросов."""
-        subs = self._store.subscriptions(user_id)[:2]
-        interests = self._store.interests(user_id, limit=20)
-        channels = [value for kind, value, _ in interests if kind == "channel"][:2]
-        categories = [value for kind, value, _ in interests if kind == "category"][:2]
-        searches = self._store.recent_searches(user_id, limit=2)
-        history_rows = self._store.history(user_id, limit=30)
-        history_ids = {row.video_id for row in history_rows if row.video_id}
-
-        jobs: list[tuple[Any, str]] = []
-        seen_channels: set[str] = set()
-        for channel_id, title in subs:
-            label = title or channel_id
-            jobs.append((
-                self._catalog.channel(channel_id, limit=FEED_PAGE_SIZE),
-                f"Новое у вашего канала «{label}»",
-            ))
-            seen_channels.add(channel_id.lower())
-            if title:
-                seen_channels.add(title.lower())
-        for name in channels:
-            if len(jobs) >= 2:
-                break
-            if name.lower() in seen_channels:
-                continue
-            jobs.append((
-                self._catalog.channel(name, limit=FEED_PAGE_SIZE),
-                f"Потому что вам нравится «{name}»",
-            ))
-            seen_channels.add(name.lower())
-        if len(jobs) < 3 and categories:
-            category = categories[0]
-            jobs.append((
-                self._catalog.trending(category, limit=FEED_PAGE_SIZE),
-                f"Популярное по теме «{CATEGORY_TITLES.get(category, category)}»",
-            ))
-        if len(jobs) < 3 and searches:
-            query = searches[0]
-            jobs.append((
-                self._ytdlp.search(query, limit=FEED_PAGE_SIZE),
-                f"По вашему запросу «{query}»",
-            ))
-        if not jobs and history_rows and history_rows[0].channel:
-            row = history_rows[0]
-            jobs.append((
-                self._catalog.channel(row.channel, limit=FEED_PAGE_SIZE),
-                f"Потому что вы смотрели «{row.title or row.channel}»",
-            ))
-
-        items: list[MediaInfo] = []
-        reasons: list[str] = []
-        seen: set[str] = set()
-
-        def hidden(item: MediaInfo, *, check_history: bool) -> bool:
-            if item.video_id and self._store.is_hidden(user_id, "video", item.video_id):
-                return True
-            if item.uploader and self._store.is_hidden(user_id, "channel", item.uploader):
-                return True
-            if check_history and item.video_id and item.video_id in history_ids:
-                return True
-            return False
-
-        if jobs:
-            outcomes = await asyncio.gather(
-                *(coro for coro, _ in jobs), return_exceptions=True,
-            )
-            for (_coro, reason), outcome in zip(jobs, outcomes):
-                if isinstance(outcome, Exception) or not outcome:
-                    continue
-                for item in outcome:
-                    if len(items) >= FEED_PAGE_SIZE:
-                        break
-                    key = item.video_id or item.url
-                    if key in seen or hidden(item, check_history=True):
-                        continue
-                    seen.add(key)
-                    items.append(item)
-                    reasons.append(reason)
-                if len(items) >= FEED_PAGE_SIZE:
-                    break
-
-        if len(items) < FEED_PAGE_SIZE:
-            try:
-                filler = await self._catalog.trending("all", limit=FEED_PAGE_SIZE)
-            except Exception:  # noqa: BLE001
-                filler = []
-            for check_history in (True, False):
-                for item in filler:
-                    if len(items) >= FEED_PAGE_SIZE:
-                        break
-                    key = item.video_id or item.url
-                    if key in seen or hidden(item, check_history=check_history):
-                        continue
-                    # Во втором проходе не отсекаем уже виденное, но не повторяем
-                    # внутри самой ленты «Для вас».
-                    if not check_history and item.video_id and item.video_id in history_ids:
-                        if key in seen:
-                            continue
-                    seen.add(key)
-                    items.append(item)
-                    reasons.append("Популярное сейчас")
-        return items, reasons
-
     async def _personal_items(self, user_id: int) -> tuple[list[MediaInfo], list[str]]:
         cached = self._personal_cache.get(user_id)
         if cached and cached[0] > time.monotonic():
             return cached[1], cached[2]
-        items, reasons = await self._collect_personal(user_id)
+        items, reasons = await collect_personal(
+            self._store, self._catalog, self._ytdlp, user_id, limit=FEED_PAGE_SIZE,
+        )
         self._personal_cache[user_id] = (time.monotonic() + PERSONAL_TTL, items, reasons)
         return items, reasons
 
@@ -2241,339 +1870,12 @@ async def run_polling(settings: Settings) -> None:
         log.info("Бот %s (@%s) на связи", me.get("name"), me.get("username"))
         bot = VideoBot(api, build_ytdlp(settings), settings)
         bot._spawn(bot.watch_subscriptions())
+        ka = keepalive.configured()
+        if ka:
+            url, interval = ka
+            bot._spawn(keepalive.keep_alive_loop(url, interval))
+            log.info("Keep-alive включён: %s каждые %.0f с", url, interval)
         await bot.run_forever()
-
-
-async def run_webhook(settings: Settings) -> None:
-    from aiohttp import web
-
-    settings.work_dir.mkdir(parents=True, exist_ok=True)
-    # Без токена страница и API мини-аппа всё равно нужны — например, чтобы
-    # проверить, что сервис на хостинге поднялся. Бот в этом случае молчит.
-    api = build_api(settings) if settings.token else None
-    bot = VideoBot(api, build_ytdlp(settings), settings) if api else None
-
-    async def handle(request: web.Request) -> web.Response:
-        if bot is None:
-            return web.json_response({"ok": False, "error": "MAX_BOT_TOKEN не задан"}, status=503)
-        try:
-            update = await request.json()
-        except ValueError:
-            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
-        bot._spawn(bot.handle_update(update))
-        return web.json_response({"ok": True})
-
-    async def health(_: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "version": VERSION, "player": True})
-
-    async def debug_yt(request: web.Request) -> web.Response:
-        """Диагностика: подхватились ли cookies и отвечает ли YouTube.
-
-        Показывает только факты (есть файл, сколько строк), но не сами cookies.
-        Результаты кэшируются на 10 минут, чтобы страницу нельзя было
-        использовать для нагрузки на YouTube. Пробы: ?probe=comments|shorts|download.
-        """
-        ytdlp = bot._ytdlp if bot is not None else build_ytdlp(settings)
-        cookies_path = getattr(ytdlp, "cookies", None)
-        lines = 0
-        cookies_expired = 0
-        if cookies_path and Path(cookies_path).exists():
-            now = time.time()
-            text = Path(cookies_path).read_text(encoding="utf-8", errors="replace")
-            for raw in text.splitlines():
-                line = raw.strip()
-                if line.startswith("#HttpOnly_"):
-                    line = line[len("#HttpOnly_"):]
-                elif not line or line.startswith("#"):
-                    continue
-                parts = line.split("\t")
-                if len(parts) < 7:
-                    continue
-                lines += 1
-                try:
-                    expires = int(parts[4])
-                except ValueError:
-                    expires = 0
-                if expires and expires < now:
-                    cookies_expired += 1
-        try:
-            from importlib.metadata import version as package_version
-            ejs_version = package_version("yt-dlp-ejs")
-        except Exception:
-            ejs_version = None
-        deno_path = shutil.which("deno")
-        if not deno_path:
-            for candidate in (
-                Path(__file__).with_name(".deno") / "bin" / "deno",
-                Path.home() / ".deno" / "bin" / "deno",
-            ):
-                if candidate.is_file():
-                    deno_path = str(candidate)
-                    break
-        info: dict[str, object] = {
-            "version": VERSION,
-            "yt_dlp_ejs": ejs_version,
-            "deno_path": deno_path,
-            "ffmpeg_path": getattr(ytdlp, "ffmpeg", None),
-            "cookies_file": bool(cookies_path and Path(cookies_path).exists()),
-            "cookies_lines": lines,
-            "cookies_expired": cookies_expired,
-            "cookies_env_set": bool(_env("COOKIES_BASE64")),
-            "cookies_env_len": len(_env("COOKIES_BASE64") or ""),
-            "cookies_bundle": COOKIES_BUNDLE.is_file(),
-            "cookies_source": _COOKIES_SOURCE,
-            "cookies_authenticated": ytdlp.cookies_authenticated(),
-            "proxy_set": bool(getattr(ytdlp, "proxy", None)),
-            "proxy_pool_len": len(getattr(ytdlp, "proxy_pool", ()) or ()),
-            "warp": warp_egress.status(),
-            "pot": pot_provider.status(),
-            "logs": list(LOG_LINES)[-40:],
-        }
-        probe = request.query.get("probe") or ""
-        if probe == "warp":
-            if request.query.get("retry") == "1":
-                proxy_url = warp_egress.ensure_proxy(settings.work_dir)
-                if proxy_url:
-                    ytdlp.proxy = proxy_url
-            result: dict[str, object] = {
-                "version": VERSION, "probe": "warp",
-                "warp": warp_egress.status(),
-                "proxy_set": bool(getattr(ytdlp, "proxy", None)),
-            }
-            if request.query.get("check") == "1":
-                result["check"] = warp_egress.check_proxy(
-                    getattr(ytdlp, "proxy", None) or warp_egress.PROXY_URL,
-                )
-            return web.json_response({**info, **result, "ok": bool(result.get("check", {}).get("ok")) if isinstance(result.get("check"), dict) else bool(warp_egress.status().get("state", "").startswith("ok"))})
-        if probe == "recent":
-            return web.json_response({**info, "probe": "recent", "events": list(RECENT)})
-        if probe:
-            # Точечные пробы проблемных операций: ?probe=comments|shorts|download.
-            cache_map = getattr(debug_yt, "_probe_cache", None)
-            if cache_map is None:
-                cache_map = {}
-                debug_yt._probe_cache = cache_map
-            raw_clients = request.query.get("clients") or ""
-            cache_key = (
-                probe
-                + (":" + (request.query.get("vid") or "") if probe in ("download", "clients", "inv") else "")
-                + (":" + raw_clients if probe == "clients" else "")
-            )
-            entry = cache_map.get(cache_key)
-            if entry and entry[0] > time.monotonic() and request.query.get("fresh") != "1":
-                return web.json_response({**info, **entry[1]})
-            result: dict[str, object] = {"probe": probe}
-            try:
-                if probe == "comments":
-                    items = await asyncio.wait_for(
-                        ytdlp.comments("https://www.youtube.com/watch?v=dQw4w9WgXcQ", limit=3),
-                        timeout=150,
-                    )
-                    result.update(
-                        ok=bool(items), count=len(items),
-                        sample=items[0]["text"][:80] if items else "",
-                    )
-                elif probe == "shorts":
-                    items = await asyncio.wait_for(Catalog(ytdlp).shorts("", limit=3), timeout=90)
-                    result.update(
-                        ok=bool(items), count=len(items),
-                        titles=[item.title[:50] for item in items[:3]],
-                    )
-                elif probe == "inv":
-                    vid = request.query.get("vid") or "pZ5NsG3JB2M"
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
-                        result.update(ok=False, error="bad vid")
-                    else:
-                        report = await asyncio.wait_for(
-                            ytdlp.invidious_probe(vid), timeout=120,
-                        )
-                        result.update(ok=report.get("meta") == "ok", **report)
-                        result["probe"] = "inv"
-                elif probe == "clients":
-                    vid = request.query.get("vid") or "jNQXAC9IVRw"
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
-                        result.update(ok=False, error="bad vid")
-                    else:
-                        names = tuple(
-                            item.strip() for item in raw_clients.split(",") if item.strip()
-                        ) or CLIENT_CANDIDATES
-                        report = await asyncio.wait_for(
-                            ytdlp.clients_report(
-                                f"https://www.youtube.com/watch?v={vid}", names,
-                            ),
-                            timeout=180,
-                        )
-                        result.update(
-                            ok=any(item["ok"] for item in report),
-                            working=[i["client"] for i in report if i["ok"]],
-                            clients=report,
-                        )
-                elif probe == "invdl":
-                    vid = request.query.get("vid") or "pZ5NsG3JB2M"
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
-                        result.update(ok=False, error="bad vid")
-                    else:
-                        work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
-                        work.mkdir(parents=True, exist_ok=True)
-                        try:
-                            path = await asyncio.wait_for(
-                                ytdlp._invidious_download(
-                                    f"https://www.youtube.com/watch?v={vid}",
-                                    work, height=240,
-                                    max_bytes=50 * 1024 * 1024,
-                                    audio_only=False, progress=None, section=None,
-                                ),
-                                timeout=140,
-                            )
-                            result.update(
-                                ok=True, size=path.stat().st_size, name=path.name,
-                                mode=getattr(ytdlp, "last_mode", ""),
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            result.update(
-                                ok=False,
-                                error=f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)}",
-                                details=str(getattr(exc, "details", "") or "")[-600:],
-                                fallback_error=getattr(ytdlp, "last_fallback_error", ""),
-                            )
-                        finally:
-                            shutil.rmtree(work, ignore_errors=True)
-                elif probe == "download":
-                    vid = request.query.get("vid") or "dQw4w9WgXcQ"
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
-                        result.update(ok=False, error="bad vid")
-                    else:
-                        work = settings.work_dir / ("debug-" + uuid.uuid4().hex)
-                        work.mkdir(parents=True, exist_ok=True)
-                        try:
-                            path = await asyncio.wait_for(
-                                ytdlp.download(
-                                    f"https://www.youtube.com/watch?v={vid}",
-                                    work, height=240, max_bytes=50 * 1024 * 1024, audio_only=False,
-                                ),
-                                timeout=115,
-                            )
-                            result.update(
-                                ok=True, size=path.stat().st_size, name=path.name,
-                                mode=getattr(ytdlp, "last_mode", ""),
-                            )
-                        finally:
-                            shutil.rmtree(work, ignore_errors=True)
-                else:
-                    result.update(ok=False, error="unknown probe")
-            except Exception as exc:  # noqa: BLE001
-                result.update(
-                    ok=False,
-                    error=f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)}",
-                    raw=str(getattr(exc, "details", "") or "")[-800:],
-                    fallback_error=getattr(ytdlp, "last_fallback_error", ""),
-                )
-            cache_map[cache_key] = (time.monotonic() + 600, result)
-            return web.json_response({**info, **result})
-        if request.query.get("check") != "1":
-            return web.json_response(info)
-        cached = getattr(debug_yt, "_cached", None)
-        if cached:
-            return web.json_response({**info, **cached})
-        try:
-            items = await asyncio.wait_for(ytdlp.search("rick astley never gonna give you up", limit=1), timeout=90)
-            info["yt_search"] = "ok" if items else "empty"
-            if items:
-                info["sample"] = items[0].title[:60]
-        except Exception as exc:  # noqa: BLE001
-            info["yt_search"] = f"fail: {type(exc).__name__}"
-            info["yt_error"] = str(getattr(exc, "user_message", exc))[:200]
-            # Сырой хвост stderr yt-dlp — без него не понять, что именно не так.
-            info["yt_raw"] = str(getattr(exc, "details", "") or "")[-500:]
-        # Проба именно видео (как при «Смотреть»/«Скачать»), а не только поиска.
-        # Идём через ytdlp._run: он учитывает cookies, прокси и ffmpeg.
-        try:
-            out = await asyncio.wait_for(
-                ytdlp._run(
-                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                    ["--dump-single-json", "--skip-download",
-                     "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
-                ),
-                timeout=120,
-            )
-            data = json.loads(out.decode("utf-8", "replace")) if out else {}
-            formats = data.get("formats") or []
-            with_url = [f for f in formats if f.get("url")]
-            video = [f for f in with_url if f.get("vcodec") not in (None, "none")]
-            audio = [f for f in with_url if f.get("acodec") not in (None, "none")]
-            info["yt_video"] = "ok" if with_url else "no_downloadable_formats"
-            info["format_count"] = len(formats)
-            info["format_url_count"] = len(with_url)
-            info["video_format_count"] = len(video)
-            info["audio_format_count"] = len(audio)
-            info["video_heights"] = sorted(
-                {f.get("height") for f in video if isinstance(f.get("height"), int)},
-                reverse=True,
-            )[:8]
-            info["yt_video_raw"] = ""
-        except Exception as exc2:  # noqa: BLE001
-            info["yt_video"] = f"fail: {type(exc2).__name__}: {exc2}"
-            info["yt_video_raw"] = str(getattr(exc2, "details", "") or "")[-500:]
-        cache_keys = (
-            "yt_search", "sample", "yt_error", "yt_raw", "yt_video", "yt_video_raw",
-            "format_count", "format_url_count", "video_format_count",
-            "audio_format_count", "video_heights",
-        )
-        debug_yt._cached = {k: info[k] for k in cache_keys if k in info}
-        asyncio.get_event_loop().call_later(600, lambda: setattr(debug_yt, "_cached", None))
-        return web.json_response(info)
-
-    async def index(_: web.Request) -> web.Response:
-        return web.Response(
-            text="Youmax MAX Bot · "+VERSION,
-            content_type="text/plain",
-            headers={"Cache-Control": "no-store"},
-        )
-
-    async def on_startup(_: web.Application) -> None:
-        # Любая ошибка на старте (неверный токен, сеть, подписка) не должна
-        # останавливать сервер: Render убил бы сервис, и в логах был бы не
-        # диагноз, а «application failed to boot».
-        if api is None or bot is None:
-            log.error("MAX_BOT_TOKEN не задан — работает только страница")
-            return
-        try:
-            me = await api.get_me()
-            log.info("Webhook-бот %s (@%s) на связи", me.get("name"), me.get("username"))
-        except Exception as exc:  # noqa: BLE001
-            log.error("API MAX недоступен (проверьте MAX_BOT_TOKEN): %s", exc)
-        bot._spawn(bot.watch_subscriptions())
-        try:
-            url = await auto_subscribe(api, settings)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Не удалось подписаться на вебхук: %s", exc)
-        else:
-            if url:
-                log.info("Подписка на вебхук обновлена: %s", url)
-
-    async def on_cleanup(_: web.Application) -> None:
-        if api is not None:
-            await api.aclose()
-
-    app = web.Application()
-    app.router.add_post(settings.webhook_path, handle)
-    app.router.add_get("/healthz", health)
-    app.router.add_get("/debug/yt", debug_yt)
-    # Диагностическая страница вместо удалённого мини-аппа.
-    app.router.add_get("/", index)
-    app.on_startup.append(on_startup)
-    app.on_cleanup.append(on_cleanup)
-    # run_app создаёт свой цикл событий, а main() уже запустил asyncio.run —
-    # поэтому поднимаем сервер прямо в текущем цикле.
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, settings.webhook_host, settings.webhook_port)
-    await site.start()
-    log.info("Webhook слушает %s:%s%s", settings.webhook_host, settings.webhook_port, settings.webhook_path)
-    try:
-        await asyncio.Event().wait()
-    finally:
-        await runner.cleanup()
 
 
 def main() -> None:
@@ -2615,6 +1917,8 @@ def main() -> None:
         elif args.subscribe:
             asyncio.run(subscribe(settings, args.subscribe))
         elif args.webhook:
+            from server import run_webhook
+
             asyncio.run(run_webhook(settings))
         else:
             asyncio.run(run_polling(settings))

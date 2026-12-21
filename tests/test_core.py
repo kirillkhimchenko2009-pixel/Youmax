@@ -1241,5 +1241,78 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item.title for item in items], ["Fallback"])
 
 
+class KeepAliveTests(unittest.IsolatedAsyncioTestCase):
+    def test_configured_uses_render_url_and_env_switch(self) -> None:
+        import keepalive
+
+        with patch.dict(os.environ, {"RENDER_EXTERNAL_URL": "https://youmax.onrender.com/"}, clear=False):
+            os.environ.pop("PUBLIC_BASE_URL", None)
+            os.environ.pop("KEEPALIVE", None)
+            os.environ.pop("KEEPALIVE_INTERVAL", None)
+            self.assertEqual(
+                keepalive.configured(),
+                ("https://youmax.onrender.com/healthz", 600.0),
+            )
+            os.environ["KEEPALIVE"] = "0"
+            self.assertIsNone(keepalive.configured())
+            os.environ["KEEPALIVE"] = "1"
+            os.environ["KEEPALIVE_INTERVAL"] = "5"
+            self.assertEqual(
+                keepalive.configured(),
+                ("https://youmax.onrender.com/healthz", 60.0),
+            )
+
+    async def test_ping_marks_ok_and_counts(self) -> None:
+        import keepalive
+
+        class FakeResponse:
+            status_code = 200
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.urls: list[str] = []
+
+            async def get(self, url: str) -> FakeResponse:
+                self.urls.append(url)
+                return FakeResponse()
+
+        keepalive._status.update({"pings": 0})
+        client = FakeClient()
+        ok = await keepalive.ping("https://example.test/healthz", client=client)
+        self.assertTrue(ok)
+        self.assertEqual(client.urls, ["https://example.test/healthz"])
+        self.assertEqual(keepalive._status["pings"], 1)
+        self.assertTrue(keepalive._status["ok"])
+
+
+class RecommendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_collect_personal_explains_and_skips_hidden(self) -> None:
+        from recommend import collect_personal
+        from store import Store
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = Store(Path(tmp) / "youmax.db")
+            store.add_event(7, "like", video_id="v0", channel="Любимый", weight=3.0)
+            store.hide(7, "channel", "Скрытый")
+            catalog = FakeCatalog(
+                trending_items=[
+                    MediaInfo(url="https://youtu.be/h", title="Скрытое", uploader="Скрытый", video_id="h"),
+                    MediaInfo(url="https://youtu.be/t", title="Популярное", uploader="Разное", video_id="t"),
+                ],
+                channel_items={
+                    "Любимый": [MediaInfo(
+                        url="https://youtu.be/n", title="Новое", uploader="Любимый", video_id="n",
+                    )],
+                    "Скрытый": [MediaInfo(
+                        url="https://youtu.be/x", title="Не надо", uploader="Скрытый", video_id="x",
+                    )],
+                },
+            )
+            items, reasons = await collect_personal(store, catalog, FakeSearchYtDlp(), 7)
+            self.assertEqual([item.video_id for item in items], ["n", "t"])
+            self.assertIn("Потому что вам нравится «Любимый»", reasons[0])
+            self.assertEqual(reasons[1], "Популярное сейчас")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -505,12 +505,12 @@ class YtDlp:
                     )
                     try:
                         stdout, stderr = await asyncio.wait_for(
-                            process.communicate(), timeout=30,
+                            process.communicate(), timeout=45,
                         )
                     except asyncio.TimeoutError:
                         process.kill()
                         await process.communicate()
-                        last = SourceUnavailable("yt-dlp не ответил за 30 с")
+                        last = SourceUnavailable("yt-dlp не ответил за 45 с")
                         log.info("yt-dlp завис (%s, %s) — пробую дальше", route or "прямо", mode)
                         break
                 finally:
@@ -1439,13 +1439,23 @@ class YtDlp:
             assert process.stdout is not None
             tail: list[str] = []
             while True:
+                # Во время склейки/ремукса ffmpeg молчит долго — это не
+                # зависание. До и во время загрузки прогресс идёт постоянно,
+                # поэтому 45 с тишины там означают реальную проблему.
+                last_line = tail[-1] if tail else ""
+                postprocess = any(
+                    marker in last_line
+                    for marker in ("[Merger]", "[VideoRemuxer]", "[ExtractAudio]", "[Fixup")
+                )
+                idle_timeout = 180.0 if postprocess else 45.0
                 try:
-                    raw = await asyncio.wait_for(process.stdout.readline(), timeout=25.0)
+                    raw = await asyncio.wait_for(process.stdout.readline(), timeout=idle_timeout)
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.wait()
                     raise SourceUnavailable(
-                        "yt-dlp завис", "нет вывода 25 с: " + " | ".join(tail[-4:]),
+                        "yt-dlp завис",
+                        f"нет вывода {int(idle_timeout)} с: " + " | ".join(tail[-4:]),
                     )
                 if not raw:
                     break

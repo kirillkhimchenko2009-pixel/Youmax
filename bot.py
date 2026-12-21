@@ -90,7 +90,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.12-youmax"
+VERSION = "2.1.13-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1865,26 +1865,10 @@ async def run_webhook(settings: Settings) -> None:
         if api is not None:
             await api.aclose()
 
-    async def debug_encrypt_cookies(request: web.Request) -> web.Response:
-        if request.method != "POST":
-            return web.json_response({"ok": False, "error": "POST only"}, status=405)
-        if request.query.get("key") != "ymx-enc-7f3a9c2e":
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        body = await request.read()
-        if not body or len(body) > 200_000:
-            return web.json_response({"ok": False, "error": "bad body"}, status=400)
-        token = _env("MAX_BOT_TOKEN")
-        if not token:
-            return web.json_response({"ok": False, "error": "no token"}, status=503)
-        from cookie_bundle import encrypt_cookies
-        blob = encrypt_cookies(token, body)
-        return web.json_response({"ok": True, "blob": blob, "size": len(body)})
-
     app = web.Application()
     app.router.add_post(settings.webhook_path, handle)
     app.router.add_get("/healthz", health)
     app.router.add_get("/debug/yt", debug_yt)
-    app.router.add_post("/debug/encrypt-cookies", debug_encrypt_cookies)
     # Диагностическая страница вместо удалённого мини-аппа.
     app.router.add_get("/", index)
     app.on_startup.append(on_startup)

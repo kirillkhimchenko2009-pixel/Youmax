@@ -27,3 +27,5 @@ services:
         value: "1"           # YouTube через Cloudflare WARP (usque) на Render
       - key: POT_AUTO
         value: "1"           # локальный PO Token (bgutil) для yt-dlp
+      - key: KEEPALIVE
+        value: "1"           # пинг собственного /healthz, чтобы Render Free не засыпал

@@ -146,6 +146,37 @@ async def run_webhook(settings: Settings) -> None:
             return web.json_response({**info, **result, "ok": bool(result.get("check", {}).get("ok")) if isinstance(result.get("check"), dict) else bool(warp_egress.status().get("state", "").startswith("ok"))})
         if probe == "recent":
             return web.json_response({**info, "probe": "recent", "events": list(RECENT)})
+        if probe == "speed":
+            routes = await ytdlp.speed_probe()
+            return web.json_response({**info, "probe": "speed", "routes": routes})
+        if probe == "uploadspeed":
+            # Проверка upload-эндпоинта MAX на маленьком файле (1 МиБ).
+            if bot is None:
+                return web.json_response({
+                    **info, "probe": "uploadspeed", "ok": False, "error": "bot disabled",
+                })
+            work = settings.work_dir / ("probe-" + uuid.uuid4().hex + ".bin")
+            try:
+                upload_info = await bot._api._request(
+                    "POST", "/uploads", params={"type": "file"},
+                )
+                keys = sorted(str(key) for key in upload_info.keys())
+                work.write_bytes(b"\0" * (1024 * 1024))
+                started = time.monotonic()
+                await bot._api.upload("file", work, "application/octet-stream")
+                elapsed = max(0.001, time.monotonic() - started)
+                return web.json_response({
+                    **info, "probe": "uploadspeed", "ok": True,
+                    "upload_keys": keys, "seconds": round(elapsed, 2),
+                    "mbps": round(1.0 / elapsed, 2),
+                })
+            except Exception as exc:  # noqa: BLE001
+                return web.json_response({
+                    **info, "probe": "uploadspeed", "ok": False,
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                })
+            finally:
+                work.unlink(missing_ok=True)
         if probe:
             # Точечные пробы проблемных операций: ?probe=comments|shorts|download.
             cache_map = getattr(debug_yt, "_probe_cache", None)

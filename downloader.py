@@ -279,7 +279,10 @@ def format_selector(height: int | None, audio_only: bool = False) -> str:
     if audio_only:
         return "bestaudio/best"
     if height:
+        # Если есть готовый progressive-файл ровно в нужном качестве (например,
+        # 720p mp4 со звуком), берём его: не нужно качать два потока и склеивать.
         return (
+            f"b[height={height}][ext=mp4]/"
             f"bv*[height<={height}][vcodec^=avc1]+ba[ext=m4a]/"
             f"bv*[height<={height}]+ba/b[height<={height}]/b"
         )
@@ -441,7 +444,9 @@ class YtDlp:
             "--socket-timeout",
             str(socket_timeout if socket_timeout is not None else self.socket_timeout),
             "--retries",
-            str(retries if retries is not None else 3),
+            str(retries if retries is not None else 2),
+            "--fragment-retries",
+            "3",
             # На Render IP YouTube отвечает 429 на HTML-страницу watch,
             # после чего cookies считаются невалидными и включается
             # «Sign in to confirm you're not a bot». API-запросы (initial
@@ -1442,7 +1447,11 @@ class YtDlp:
             if audio_only:
                 args += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
             else:
-                args += ["--merge-output-format", "mp4", "--remux-video", "mp4"]
+                # Ускоряем большие загрузки: 2 параллельных потока по 10 МБ
+                # (на Render Free больше не стоит — 512 МБ RAM и 0.1 CPU).
+                if not section:
+                    args += ["--http-chunk-size", "10M", "--concurrent-fragments", "2"]
+                args += ["--merge-output-format", "mp4"]
             args.append(url)
 
             process = await asyncio.create_subprocess_exec(
@@ -1525,6 +1534,41 @@ class YtDlp:
         self.last_mode = mode or self._mode_name(use_cookies, player_client)
         log.info("Скачано %s (%s), режим %s", path.name, human_size(size), self.last_mode)
         return path
+
+    async def speed_probe(self) -> list[dict[str, object]]:
+        """Замерить скорость скачивания через каждый маршрут (для /debug/yt)."""
+        routes: list[str | None] = []
+        for item in [self.proxy, *self.proxy_pool, None]:
+            if item not in routes:
+                routes.append(item)
+        url = "https://speed.cloudflare.com/__down?bytes=1500000"
+        results: list[dict[str, object]] = []
+
+        async def measure(label: str, proxy: str | None) -> None:
+            started = time.monotonic()
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(10.0, read=15.0), trust_env=False, proxy=proxy,
+                ) as client:
+                    response = await client.get(url)
+                elapsed = max(0.001, time.monotonic() - started)
+                size = len(response.content)
+                results.append({
+                    "route": label, "ok": response.status_code == 200,
+                    "status": response.status_code, "bytes": size,
+                    "seconds": round(elapsed, 2),
+                    "mbps": round(size / elapsed / 1024 / 1024, 2),
+                })
+            except Exception as exc:  # noqa: BLE001
+                results.append({
+                    "route": label, "ok": False,
+                    "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+                })
+
+        await asyncio.gather(
+            *(measure("proxy" if route else "direct", route) for route in routes)
+        )
+        return results
 
     def _error(self, output: str) -> DownloadError:
         """Переводит типовые ошибки yt-dlp в понятный пользователю текст.

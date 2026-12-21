@@ -129,7 +129,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.2.2-youmax"
+VERSION = "2.2.3-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -831,17 +831,22 @@ class VideoBot:
         label = "фрагмент" if section else ("аудио" if audio else (f"{height}p" if height else "лучшее качество"))
         work = self._settings.work_dir / uuid.uuid4().hex
         work.mkdir(parents=True, exist_ok=True)
+        upload_started = 0.0
+        upload_spent = 0.0
         try:
             await self._safe_render(target, message_id, f"⏳ Скачиваю {label}…")
+            download_started = time.monotonic()
             async with self._semaphore:
                 path = await self._fetch(
                     session, work, target, message_id, label,
                     height=height, audio=audio, section=section,
                 )
+            download_spent = time.monotonic() - download_started
             size = path.stat().st_size
             record_event(
                 "download-ok", session.url, size=size,
                 mode=getattr(self._ytdlp, "last_mode", ""), height=height, audio=audio,
+                seconds=round(download_spent, 1),
             )
             too_big = not audio and size > self._settings.max_video_mb * 1024 * 1024
             kind = "audio" if audio else ("file" if too_big else "video")
@@ -849,14 +854,31 @@ class VideoBot:
                 target, message_id,
                 f"📤 Отправляю {'файлом' if too_big else 'в MAX'} · {human_size(size)}…",
             )
+            upload_started = time.monotonic()
             token = await self._api.upload(kind, path, _mime_for(path, audio))
+            upload_spent = time.monotonic() - upload_started
             attachment = [{"type": kind, "payload": {"token": token, "name": path.name}}]
             keyboard = [[
                 {"type": "callback", "text": "🔁 Другое качество", "payload": f"menu|{session.sid}"},
                 {"type": "callback", "text": "🎬 Похожие", "payload": f"rel|{session.sid}"},
             ]]
+            send_started = time.monotonic()
             await self._send_attachment_waiting(
                 target, message_id, session, attachment, keyboard,
+            )
+            send_spent = time.monotonic() - send_started
+            mb = size / 1024 / 1024
+            log.info(
+                "Тайминги %s: скачивание %.1f с, upload %.1f с (%.1f МБ, %.2f МБ/с), "
+                "отправка %.1f с",
+                session.info.title[:60], download_spent, upload_spent, mb,
+                mb / upload_spent if upload_spent else 0.0, send_spent,
+            )
+            record_event(
+                "timings", session.url, height=height, audio=audio, mb=round(mb, 1),
+                download=round(download_spent, 1), upload=round(upload_spent, 1),
+                send=round(send_spent, 1),
+                upload_mbps=round(mb / upload_spent, 2) if upload_spent else 0.0,
             )
         except TooLarge as exc:
             log.info("Файл не влез: %s", exc)

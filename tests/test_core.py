@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -98,15 +99,14 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(info.duration, 95)
         self.assertEqual(info.uploader, "Канал")
 
-    def test_hint_keyboard_has_search_callback(self) -> None:
+    def test_hint_keyboard_has_three_sections(self) -> None:
         buttons = [button for row in hint_keyboard() for button in row]
-        self.assertIn(
-            {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
-            buttons,
-        )
-        self.assertIn(
-            {"type": "callback", "text": "🔥 Тренды", "payload": "trend|all"},
-            buttons,
+        payloads = [button["payload"] for button in buttons]
+        # Главное меню: три крупных раздела вместо россыпи кнопок.
+        self.assertEqual(payloads, ["foryou", "find", "library"])
+        self.assertEqual(
+            [button["text"] for button in buttons],
+            ["▶ Смотреть", "🔎 Найти", "📚 Моё"],
         )
 
     def test_search_and_recommendations_are_coroutines(self) -> None:
@@ -457,36 +457,39 @@ class CardTests(unittest.TestCase):
     def test_card_buttons(self) -> None:
         text, rows = build_card(self.session)
         payloads = [button["payload"] for row in rows for button in row if button["type"] == "callback"]
-        self.assertIn("dl|abc", payloads)
-        self.assertIn("au|abc", payloads)
         self.assertIn("watch|abc", payloads)
+        self.assertIn("quality|abc", payloads)
+        self.assertIn("au|abc", payloads)
         self.assertIn("later|abc", payloads)
         self.assertIn("like|abc", payloads)
+        self.assertIn("more|abc", payloads)
+        self.assertIn("goto|home", payloads)
+        self.assertIn("home", payloads)
         self.assertIn("Тестовое &lt;видео&gt;", text)
 
-    def test_generic_source_gets_extra_buttons(self) -> None:
-        info = MediaInfo(url="https://example.com/v", title="X", duration=30)
-        session = Session(sid="g", url="https://example.com/v", info=info, created=0)
-        _, rows = build_card(session)
-        # Новый дизайн: у карточки всегда есть ссылка-кнопка на источник.
-        self.assertTrue(any(button.get("type") == "link" for row in rows for button in row))
-        self.assertNotIn("home", [b.get("payload") for row in build_card(self.session)[1] for b in row])
+    def test_card_uses_liked_saved_and_back_state(self) -> None:
+        text, rows = build_card(
+            self.session, liked=True, saved=True, back="feed|f1",
+        )
+        buttons = [button for row in rows for button in row]
+        texts = [button.get("text", "") for button in buttons]
+        payloads = [button.get("payload", "") for button in buttons]
+        self.assertIn("💔 Убрать из избранного", texts)
+        self.assertIn("✅ В «Позже»", texts)
+        self.assertIn("goto|feed|f1", payloads)
+        self.assertIn("▶ Смотреть", texts)
+        self.assertEqual(rows[0][0]["payload"], "watch|abc")
 
-    def test_long_video_warning(self) -> None:
-        info = MediaInfo(url="u", title="X", duration=3 * 3600, heights=[1080])
-        self.assertTrue(info.will_be_too_large(240))
-        short = MediaInfo(url="u", title="X", duration=30, heights=[720])
-        self.assertFalse(short.will_be_too_large(240))
-
-    def test_card_has_watch_button_and_recommendations(self) -> None:
+    def test_card_has_watch_button_and_more(self) -> None:
         _, rows = build_card(self.session)
         buttons = [button for row in rows for button in row]
         payloads = [button.get("payload", "") for button in buttons]
-        # Плеер в боте: «▶ Смотреть» готовит 720p для видеовложения MAX.
+        # Главное действие — «▶ Смотреть», остальное спрятано в «⋯ Ещё».
         self.assertIn("watch|abc", payloads)
-        self.assertIn("rel|abc", payloads)
+        self.assertIn("more|abc", payloads)
         texts = [button["text"] for button in buttons]
         self.assertIn("▶ Смотреть", texts)
+        self.assertIn("⋯ Ещё", texts)
         self.assertNotIn("▶️ Смотреть в YouTube", texts)
 
     def test_card_shows_channel_duration_views(self) -> None:
@@ -501,11 +504,16 @@ class CardTests(unittest.TestCase):
 
     def test_card_quality_buttons_are_callbacks(self) -> None:
         _, rows = build_card(self.session)
-        quality = [b for row in rows for b in row if b["type"] == "callback" and b["payload"].startswith("dl|")]
-        # Новый дизайн: «⬇ Скачать» — лучшее доступное; отдельные кнопки —
-        # только качества выше 720p (720p уже играет по «▶ Смотреть»).
-        self.assertEqual([b["text"] for b in quality], ["⬇ Скачать", "1080p"])
-        self.assertTrue(all(b["payload"].startswith("dl|abc") for b in quality))
+        quality = [b for row in rows for b in row if b["type"] == "callback" and b["payload"].startswith("quality|")]
+        # Качество выбирается на отдельном экране по кнопке «⬇ Скачать».
+        self.assertEqual([b["text"] for b in quality], ["⬇ Скачать"])
+        self.assertEqual(quality[0]["payload"], "quality|abc")
+
+    def test_long_video_warning(self) -> None:
+        info = MediaInfo(url="u", title="X", duration=3 * 3600, heights=[1080])
+        self.assertTrue(info.will_be_too_large(240))
+        short = MediaInfo(url="u", title="X", duration=30, heights=[720])
+        self.assertFalse(short.will_be_too_large(240))
 
     def test_watch_url_normalises_youtube_forms(self) -> None:
         cases = {
@@ -686,7 +694,12 @@ class FakeApi:
         self.sent: list[dict] = []
         self.edited: list[tuple[str, dict]] = []
         self.uploads: list[tuple[str, str]] = []
+        self.answered: list[dict] = []
         self.reject_images = reject_images
+
+    async def answer_callback(self, callback_id, **kwargs):
+        self.answered.append({"callback_id": callback_id, **kwargs})
+        return {}
 
     async def send_message(self, **kwargs):
         if self.reject_images and any(item["type"] == "image" for item in kwargs.get("attachments") or ()):
@@ -820,15 +833,13 @@ class CardFlowTests(unittest.IsolatedAsyncioTestCase):
             bot = VideoBot(api, FakeProbe(None), Settings(token="t", work_dir=Path(tmp)))
             await bot._send_card({"chat_id": 1}, self._session())
 
-        self.assertEqual(len(api.sent), 2)
-        cover, card = api.sent
-        # Обложка — отдельное image-вложение по url, самым крупным вариантом.
-        self.assertEqual(cover["attachments"], [
+        # Обложка, текст и кнопки — одним сообщением.
+        self.assertEqual(len(api.sent), 1)
+        card = api.sent[0]
+        self.assertEqual(card["attachments"], [
             {"type": "image", "payload": {"url": "https://i.ytimg.com/vi/x/maxresdefault.jpg"}},
         ])
-        self.assertIn("Ролик", cover["text"])
-        # Карточка — текст, без вложений, но с клавиатурой.
-        self.assertNotIn("attachments", card)
+        self.assertIn("Ролик", card["text"])
         self.assertTrue(card["keyboard"])
 
     async def test_cover_falls_back_to_next_url(self) -> None:
@@ -844,8 +855,8 @@ class CardFlowTests(unittest.IsolatedAsyncioTestCase):
             bot = VideoBot(api, FakeProbe(None), Settings(token="t", work_dir=Path(tmp)))
             await bot._send_card({"chat_id": 1}, self._session())
 
+        self.assertEqual(len(api.sent), 1)
         self.assertEqual(api.sent[0]["attachments"][0]["payload"]["url"], "https://i.ytimg.com/vi/x/hqdefault.jpg")
-        self.assertEqual(len(api.sent), 2)
 
     async def test_card_sent_without_cover(self) -> None:
         api = FakeApi(reject_images=True)
@@ -892,15 +903,203 @@ class CardFlowTests(unittest.IsolatedAsyncioTestCase):
             await bot._show_card({"chat_id": 1}, "https://youtu.be/x")
 
         self.assertEqual(len(bot._sessions), 1)
-        self.assertEqual(len(api.sent), 2)
-        self.assertIn("Ролик", api.sent[1]["text"])
+        self.assertEqual(len(api.sent), 1)
+        self.assertIn("Ролик", api.sent[0]["text"])
+        self.assertTrue(api.sent[0]["keyboard"])
+
+
+class FakeCatalog:
+    def __init__(self, trending_items=None, channel_items=None) -> None:
+        self.trending_items = trending_items or []
+        self.channel_items = channel_items or {}
+        self.calls: list[tuple] = []
+
+    async def trending(self, category="all", limit=10, page=1):
+        self.calls.append(("trending", category, limit, page))
+        return list(self.trending_items)
+
+    async def channel(self, channel, limit=10, page=1):
+        self.calls.append(("channel", channel, limit))
+        return list(self.channel_items.get(channel, []))
+
+    async def shorts(self, channel, limit=10, page=1):
+        return []
+
+    async def comments(self, url, limit=8):
+        return []
+
+
+class FakeSearchYtDlp(FakeYtDlp):
+    async def search(self, query, limit=6, page=1):
+        return []
+
+
+def _make_bot(tmp: str, api=None, catalog=None, ytdlp=None) -> VideoBot:
+    env = {"DATA_DIR": tmp}
+    with patch.dict(os.environ, env, clear=False):
+        bot = VideoBot(
+            api or FakeApi(),
+            ytdlp or FakeSearchYtDlp(),
+            Settings(token="t", work_dir=Path(tmp)),
+        )
+    if catalog is not None:
+        bot._catalog = catalog
+    return bot
+
+
+class UiFlowTests(unittest.IsolatedAsyncioTestCase):
+    def _session(self, sid: str = "s1") -> Session:
+        info = MediaInfo(
+            url="https://youtu.be/v1", title="Ролик про котиков",
+            uploader="Канал", duration=600, heights=[1080, 720, 480],
+            video_id="v1", thumbnail="https://i.ytimg.com/vi/v1/hqdefault.jpg",
+        )
+        return Session(sid=sid, url=info.url, info=info, created=0.0)
+
+    async def test_feed_buttons_have_titles_and_nav(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            items = [
+                MediaInfo(url="https://youtu.be/a", title="Первый ролик", duration=95,
+                          uploader="Канал", video_id="a"),
+                MediaInfo(url="https://youtu.be/b", title="Второй ролик", duration=70,
+                          uploader="Канал", video_id="b"),
+            ]
+            await bot._send_feed({"user_id": 1}, items, title="<b>Тест</b>")
+            message = api.sent[-1]
+            keyboard = message["keyboard"]
+            # Кнопки роликов — с названием и длительностью, а не просто «1», «2».
+            self.assertTrue(keyboard[0][0]["text"].startswith("1 · Первый ролик"))
+            self.assertIn("1:35", keyboard[0][0]["text"])
+            self.assertTrue(keyboard[1][0]["text"].startswith("2 · Второй ролик"))
+            nav = keyboard[-1]
+            self.assertEqual([b["text"] for b in nav], ["← Назад", "🏠 Меню"])
+            # «Назад» из карточки вернёт в эту же ленту.
+            key = keyboard[0][0]["payload"].split("|", 1)[1]
+            self.assertTrue(bot._parents[key].startswith("feed|"))
+            await bot._send_card({"user_id": 1}, bot._sessions[key])
+            card_rows = api.sent[-1]["keyboard"]
+            back = [b for row in card_rows for b in row if b.get("text") == "← Назад"][0]
+            self.assertEqual(back["payload"], f"goto|{bot._parents[key]}")
+
+    async def test_quality_screen_lists_heights_and_saves_choice(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            session = self._session()
+            bot._sessions[session.sid] = session
+            await bot._send_quality({"user_id": 5}, session)
+            message = api.sent[-1]
+            self.assertIn("Выберите качество", message["text"])
+            buttons = [b for row in message["keyboard"] for b in row]
+            payloads = [b.get("payload", "") for b in buttons]
+            self.assertIn("dl|s1|1080", payloads)
+            self.assertIn("dl|s1|720", payloads)
+            self.assertIn("dl|s1|480", payloads)
+            self.assertTrue(any("МБ" in b["text"] for b in buttons))
+
+            spawned: list[object] = []
+            bot._spawn = lambda coro: (spawned.append(coro), coro.close())  # type: ignore[method-assign]
+            await bot._on_callback({
+                "callback": {"payload": "dl|s1|480", "callback_id": "cb1"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertEqual(bot._store.quality(5), 480)
+            self.assertEqual(len(spawned), 1)
+
+    async def test_settings_screen_changes_quality_and_notify(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            await bot._send_settings({"user_id": 5})
+            keyboard = api.sent[-1]["keyboard"]
+            payloads = [b.get("payload", "") for row in keyboard for b in row]
+            self.assertIn("setquality|720", payloads)
+            self.assertIn("notify", payloads)
+            self.assertIn("interests", payloads)
+            await bot._on_callback({
+                "callback": {"payload": "setquality|1080", "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertEqual(bot._store.quality(5), 1080)
+            await bot._on_callback({
+                "callback": {"payload": "notify", "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertFalse(bot._store.notify(5))
+            self.assertTrue(api.edited)
+
+    async def test_personal_feed_uses_interests_and_cache(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            catalog = FakeCatalog(
+                trending_items=[MediaInfo(url="https://youtu.be/t", title="Популярное",
+                                          uploader="Разное", video_id="t")],
+                channel_items={"Любимый": [MediaInfo(
+                    url="https://youtu.be/n", title="Новое видео", uploader="Любимый",
+                    duration=120, video_id="n",
+                )]},
+            )
+            bot = _make_bot(tmp, api, catalog=catalog)
+            bot._store.add_event(7, "like", video_id="v0", channel="Любимый", weight=3.0)
+            await bot._send_personal({"user_id": 7})
+            text = api.sent[-1]["text"]
+            self.assertIn("Потому что вам нравится «Любимый»", text)
+            self.assertIn("Популярное сейчас", text)
+            self.assertTrue(api.sent[-1]["keyboard"][0][0]["text"].startswith("1 · Новое видео"))
+            calls = len(catalog.calls)
+            await bot._send_personal({"user_id": 7})
+            # Второй показ берётся из кэша и не дёргает yt-dlp повторно.
+            self.assertEqual(len(catalog.calls), calls)
+
+    async def test_not_interested_hides_video_and_channel(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            session = self._session()
+            bot._sessions[session.sid] = session
+            await bot._on_callback({
+                "callback": {"payload": "notint|s1", "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertTrue(bot._store.is_hidden(5, "video", "v1"))
+            self.assertTrue(bot._store.is_hidden(5, "channel", "Канал"))
+            self.assertIn("Скрыто", api.sent[-1]["text"])
+
+    async def test_interests_screen_lists_and_removes(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            bot._store.bump_interest(5, "channel", "Любимый", 3.0)
+            await bot._send_interests({"user_id": 5})
+            message = api.sent[-1]
+            self.assertIn("Любимый", message["text"])
+            payloads = [b.get("payload", "") for row in message["keyboard"] for b in row]
+            self.assertIn("uninterest|channel|Любимый", payloads)
+            await bot._on_callback({
+                "callback": {"payload": "uninterest|channel|Любимый", "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertEqual(bot._store.interests(5), [])
+
+    async def test_more_screen_has_hidden_actions(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            await bot._send_more({"user_id": 5}, self._session())
+            keyboard = api.sent[-1]["keyboard"]
+            payloads = [b.get("payload", "") for row in keyboard for b in row]
+            for expected in ("cm|s1", "chan|s1", "cut|s1", "rel|s1", "notint|s1", "menu|s1", "home"):
+                self.assertIn(expected, payloads)
+            self.assertTrue(any(b.get("type") == "link" for row in keyboard for b in row))
 
 
 class StoreTests(unittest.TestCase):
     def setUp(self) -> None:
         import tempfile
 
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.store = Store(Path(self._tmp.name) / "test.db")
 
     def tearDown(self) -> None:
@@ -943,8 +1142,31 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([(row[0], row[1]) for row in to_check], [(1, "@channel")])
         self.store.mark_last_video(1, "@channel", "vid9")
         self.assertEqual(self.store.channels_to_check()[0][3], "vid9")
+        self.assertEqual(self.store.subscriptions(1), [("@channel", "Канал")])
         self.store.unsubscribe(1, "@channel")
         self.assertEqual(self.store.channels_to_check(), [])
+        self.assertEqual(self.store.subscriptions(1), [])
+
+    def test_interests_events_and_hidden(self) -> None:
+        self.store.add_event(
+            5, "like", video_id="v1", channel="Канал", category="tech", weight=3.0,
+        )
+        self.assertEqual(self.store.interests(5, "channel")[0][:2], ("channel", "Канал"))
+        self.assertEqual(self.store.interests(5, "category")[0][:2], ("category", "tech"))
+        self.store.bump_interest(5, "channel", "Канал", -5.0)
+        self.assertEqual(self.store.interests(5, "channel"), [])
+        self.store.remove_interest(5, "category", "tech")
+        self.assertEqual(self.store.interests(5), [])
+        self.store.bump_interest(5, "channel", "Другой", 2.0)
+        self.store.clear_interests(5)
+        self.assertEqual(self.store.interests(5), [])
+
+        self.store.add_event(5, "search", query="котики")
+        self.assertEqual(self.store.recent_searches(5), ["котики"])
+        self.store.hide(5, "video", "v1")
+        self.assertTrue(self.store.is_hidden(5, "video", "v1"))
+        self.store.clear_hidden(5)
+        self.assertFalse(self.store.is_hidden(5, "video", "v1"))
 
 
 class CatalogTests(unittest.IsolatedAsyncioTestCase):
@@ -979,7 +1201,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         import tempfile
         from deno_bootstrap import ensure_deno
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             bin_dir = root / ".deno" / "bin"
             bin_dir.mkdir(parents=True)

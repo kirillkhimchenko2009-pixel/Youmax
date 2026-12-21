@@ -58,7 +58,35 @@ CREATE TABLE IF NOT EXISTS subs (
     ts REAL NOT NULL,
     PRIMARY KEY (user_id, channel_id)
 );
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    video_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL DEFAULT '',
+    query TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS interests (
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 0,
+    ts REAL NOT NULL,
+    PRIMARY KEY (user_id, kind, value)
+);
+CREATE TABLE IF NOT EXISTS hidden (
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (user_id, kind, value)
+);
 CREATE INDEX IF NOT EXISTS idx_history_user ON history(user_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_interests_user ON interests(user_id, weight DESC);
 """
 
 
@@ -115,6 +143,113 @@ class Store:
             "ON CONFLICT(user_id) DO UPDATE SET notify=excluded.notify",
             (user_id, int(enabled)),
         )
+        self._db.commit()
+
+    # --- события и интересы ------------------------------------------------
+
+    def add_event(
+        self,
+        user_id: int,
+        kind: str,
+        *,
+        video_id: str = "",
+        title: str = "",
+        channel: str = "",
+        query: str = "",
+        category: str = "",
+        weight: float = 0.0,
+    ) -> None:
+        """Запомнить действие и (если задан вес) обновить интересы."""
+        now = time.time()
+        self._db.execute(
+            "INSERT INTO events(user_id, kind, video_id, title, channel, query, category, ts) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (user_id, kind, video_id, title, channel, query, category, now),
+        )
+        if weight:
+            if channel:
+                self._bump_interest(user_id, "channel", channel, weight, now)
+            if category:
+                self._bump_interest(user_id, "category", category, weight, now)
+        self._db.commit()
+
+    def _bump_interest(
+        self, user_id: int, kind: str, value: str, delta: float, now: float,
+    ) -> None:
+        value = value.strip()[:160]
+        if not value:
+            return
+        row = self._db.execute(
+            "SELECT weight FROM interests WHERE user_id=? AND kind=? AND value=?",
+            (user_id, kind, value),
+        ).fetchone()
+        weight = max(-20.0, min(60.0, (float(row[0]) if row else 0.0) + delta))
+        self._db.execute(
+            "INSERT INTO interests(user_id, kind, value, weight, ts) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(user_id, kind, value) DO UPDATE SET "
+            "weight=excluded.weight, ts=excluded.ts",
+            (user_id, kind, value, weight, now),
+        )
+
+    def bump_interest(self, user_id: int, kind: str, value: str, delta: float) -> None:
+        self._bump_interest(user_id, kind, value, delta, time.time())
+        self._db.commit()
+
+    def interests(
+        self, user_id: int, kind: str | None = None, limit: int = 10,
+    ) -> list[tuple[str, str, float]]:
+        """(kind, value, weight) — положительные интересы, самые сильные сверху."""
+        if kind:
+            rows = self._db.execute(
+                "SELECT kind, value, weight FROM interests "
+                "WHERE user_id=? AND kind=? AND weight > 0 ORDER BY weight DESC LIMIT ?",
+                (user_id, kind, limit),
+            ).fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT kind, value, weight FROM interests "
+                "WHERE user_id=? AND weight > 0 ORDER BY weight DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        return [(str(row[0]), str(row[1]), float(row[2])) for row in rows]
+
+    def remove_interest(self, user_id: int, kind: str, value: str) -> None:
+        self._db.execute(
+            "DELETE FROM interests WHERE user_id=? AND kind=? AND value=?",
+            (user_id, kind, value),
+        )
+        self._db.commit()
+
+    def clear_interests(self, user_id: int) -> None:
+        self._db.execute("DELETE FROM interests WHERE user_id=?", (user_id,))
+        self._db.commit()
+
+    def recent_searches(self, user_id: int, limit: int = 5) -> list[str]:
+        rows = self._db.execute(
+            "SELECT query FROM events WHERE user_id=? AND kind='search' AND query != '' "
+            "GROUP BY query ORDER BY MAX(ts) DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    # --- скрытое ------------------------------------------------------------
+
+    def hide(self, user_id: int, kind: str, value: str) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO hidden(user_id, kind, value, ts) VALUES(?,?,?,?)",
+            (user_id, kind, value, time.time()),
+        )
+        self._db.commit()
+
+    def is_hidden(self, user_id: int, kind: str, value: str) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM hidden WHERE user_id=? AND kind=? AND value=?",
+            (user_id, kind, value),
+        ).fetchone()
+        return bool(row)
+
+    def clear_hidden(self, user_id: int) -> None:
+        self._db.execute("DELETE FROM hidden WHERE user_id=?", (user_id,))
         self._db.commit()
 
     # --- общие списки видео -------------------------------------------------
@@ -221,6 +356,14 @@ class Store:
         ).fetchone()
         return bool(row)
 
+    def subscriptions(self, user_id: int) -> list[tuple[str, str]]:
+        """(channel_id, channel_title) — каналы, на которые подписан пользователь."""
+        rows = self._db.execute(
+            "SELECT channel_id, channel_title FROM subs WHERE user_id=? ORDER BY ts DESC",
+            (user_id,),
+        ).fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
     def channels_to_check(self) -> list[tuple[int, str, str, str]]:
         """Подписки всех пользователей с уведомлениями: (user_id, channel_id, title, last_video_id)."""
         rows = self._db.execute(
@@ -237,7 +380,8 @@ class Store:
             "SELECT user_id FROM saved UNION "
             "SELECT user_id FROM liked UNION "
             "SELECT user_id FROM subs UNION "
-            "SELECT user_id FROM settings)"
+            "SELECT user_id FROM settings UNION "
+            "SELECT user_id FROM events)"
         ).fetchall()
         return [int(row[0]) for row in rows]
 

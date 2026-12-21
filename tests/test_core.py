@@ -219,8 +219,12 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             return FakeProcess(0, b"{}", b"")
 
         with tempfile.TemporaryDirectory() as tmp:
+            original = (
+                "# Netscape HTTP Cookie File\n"
+                "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2000000000\tLOGIN_INFO\tlogin\n"
+            )
             master = Path(tmp) / "cookies.txt"
-            master.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            master.write_text(original, encoding="utf-8")
             ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
             with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
                 out = await ytdlp._run("https://example.com", ["--dump-single-json"])
@@ -234,7 +238,7 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(captured["cookie_arg"], str(master))
             self.assertTrue(Path(captured["cookie_arg"]).name.startswith("youmax-cookies-"))
             # Исходный файл не тронут, временная копия удалена после запуска.
-            self.assertEqual(master.read_text(encoding="utf-8"), "# Netscape HTTP Cookie File\n")
+            self.assertEqual(master.read_text(encoding="utf-8"), original)
             self.assertFalse(Path(captured["cookie_arg"]).exists())
 
     async def test_ytdlp_prefers_anonymous_mode(self) -> None:
@@ -257,6 +261,7 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             master = Path(tmp) / "cookies.txt"
             master.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
             ytdlp = YtDlp("yt-dlp", cookies=str(master), cookies_from_browser="chrome", ffmpeg="")
+            self.assertTrue(ytdlp.cookies_authenticated())
             with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
                 await ytdlp._run("https://example.com", ["--dump-single-json"])
 
@@ -280,14 +285,41 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 raise BlockedError("Sign in to confirm you're not a bot")
             return dest / "ok.mp4"
 
-        ytdlp = YtDlp("yt-dlp", cookies="cookies.txt", ffmpeg="")
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp)
+            master = dest / "cookies.txt"
+            master.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tLOGIN_INFO\tlogin\n",
+                encoding="utf-8",
+            )
+            ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
             with patch.object(ytdlp, "_download_via", side_effect=fake_download_via):
                 path = await ytdlp.download("https://example.com", dest, max_bytes=1024)
         self.assertEqual(path, dest / "ok.mp4")
         self.assertEqual(clients, [None, *FALLBACK_CLIENTS, None])
         self.assertEqual(attempts, [False] * (len(FALLBACK_CLIENTS) + 1) + [True])
+
+    def test_anonymous_cookies_are_skipped_and_pot_args_passed(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            master = Path(tmp) / "cookies.txt"
+            master.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tVISITOR_INFO1_LIVE\tabc\n",
+                encoding="utf-8",
+            )
+            ytdlp = YtDlp(
+                "yt-dlp", cookies=str(master), ffmpeg="",
+                pot_url="http://127.0.0.1:4416", pot_plugin_dir="/opt/youmax/pot/plugin_root",
+            )
+            self.assertFalse(ytdlp.cookies_authenticated())
+            self.assertNotIn((True, None), ytdlp._attempts())
+            args = ytdlp._base_args()
+            self.assertIn("--plugin-dirs", args)
+            self.assertEqual(args[args.index("--plugin-dirs") + 1], "/opt/youmax/pot/plugin_root")
+            self.assertIn("youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416", args)
 
     async def test_download_final_error_is_not_retried(self) -> None:
         from downloader import FinalError

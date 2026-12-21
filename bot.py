@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 
 import cookie_bundle
+import pot_provider
 import warp_egress
 from downloader import (
     CLIENT_CANDIDATES,
@@ -89,7 +90,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.1.11-youmax"
+VERSION = "2.1.12-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1493,12 +1494,23 @@ def build_ytdlp(settings: Settings) -> YtDlp:
         except Exception as exc:  # noqa: BLE001
             log.warning("WARP-прокси не поднялся: %s", exc)
             proxy = None
+    # PO Token (bgutil): без Node.js, один бинарник + плагин для yt-dlp.
+    # Как у других ботов (reclip, waqqad): WARP + PO Token + Deno/EJS.
+    pot_url: str | None = None
+    pot_plugin_dir = None
+    if pot_provider.enabled():
+        try:
+            pot_url, pot_plugin_dir = pot_provider.ensure_provider(settings.work_dir)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("PO Token провайдер не поднялся: %s", exc)
     return YtDlp(
         settings.ytdlp,
         proxy=proxy,
         proxy_pool=settings.proxy_pool,
         cookies=settings.cookies,
         cookies_from_browser=settings.cookies_from_browser,
+        pot_url=pot_url,
+        pot_plugin_dir=pot_plugin_dir,
     )
 
 
@@ -1621,9 +1633,11 @@ async def run_webhook(settings: Settings) -> None:
             "cookies_env_len": len(_env("COOKIES_BASE64") or ""),
             "cookies_bundle": COOKIES_BUNDLE.is_file(),
             "cookies_source": _COOKIES_SOURCE,
+            "cookies_authenticated": ytdlp.cookies_authenticated(),
             "proxy_set": bool(getattr(ytdlp, "proxy", None)),
             "proxy_pool_len": len(getattr(ytdlp, "proxy_pool", ()) or ()),
             "warp": warp_egress.status(),
+            "pot": pot_provider.status(),
         }
         probe = request.query.get("probe") or ""
         if probe == "warp":

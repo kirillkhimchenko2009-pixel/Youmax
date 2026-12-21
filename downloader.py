@@ -28,10 +28,14 @@ log = logging.getLogger(__name__)
 # confirm you're not a bot» или «The page needs to be reloaded», а android и
 # android_vr в тот же момент отдают ролик без cookies и PO-token.
 CLIENT_CANDIDATES = (
-    "web", "tv", "tv_simply", "web_safari",
+    "web", "tv", "tv_simply", "web_safari", "tv_samsung", "visionos",
+    "tv_downgraded", "web_embedded",
     "mweb", "ios", "android", "android_vr",
 )
-FALLBACK_CLIENTS = ("android", "android_vr")
+# Рабочая лестница клиентов у ботов с WARP + PO Token (reclip-installer):
+# клиенты по умолчанию уже включают tv_samsung/visionos, а здесь — запасные,
+# которые yt-dlp умеет проходить с PO Token без cookies.
+FALLBACK_CLIENTS = ("tv_downgraded", "web_embedded", "mweb", "android_vr")
 
 # Резервный источник для YouTube, когда IP хостинга упёрся в проверку «не бот»
 # для всех клиентов: публичный Invidious API (другой IP) отдаёт метаданные,
@@ -293,6 +297,8 @@ class YtDlp:
         cookies_from_browser: str | None = None,
         socket_timeout: int = 30,
         ffmpeg: str | None = None,
+        pot_url: str | None = None,
+        pot_plugin_dir: str | Path | None = None,
     ) -> None:
         self.binary = binary
         self.proxy = proxy
@@ -301,6 +307,9 @@ class YtDlp:
         self.cookies = cookies
         self.cookies_from_browser = cookies_from_browser
         self.socket_timeout = socket_timeout
+        # Локальный поставщик PO Token (bgutil) и его плагин для yt-dlp.
+        self.pot_url = pot_url
+        self.pot_plugin_dir = str(pot_plugin_dir) if pot_plugin_dir else None
         # Явный путь (в том числе пустая строка в тестах) или автоопределение.
         self.ffmpeg = find_ffmpeg() if ffmpeg is None else ffmpeg
         # Функция video_id -> название: нужна, чтобы найти похожие, когда
@@ -369,17 +378,34 @@ class YtDlp:
             except OSError:
                 pass
 
+    def cookies_authenticated(self) -> bool:
+        """Есть ли в cookies.txt признак входа в аккаунт (LOGIN_INFO).
+
+        Анонимные (logged-out) cookies не только не помогают против
+        «Sign in to confirm you're not a bot», но и провоцируют проверку,
+        поэтому без LOGIN_INFO попытку с cookies пропускаем.
+        """
+        if self.cookies_from_browser:
+            return True
+        if not self.cookies:
+            return False
+        try:
+            text = Path(self.cookies).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return "\tLOGIN_INFO\t" in text or "\nLOGIN_INFO\t" in text
+
     def _attempts(self) -> list[tuple[bool, str | None]]:
         """Порядок попыток: (использовать cookies, player_client).
 
-        Сначала анонимно клиентами yt-dlp по умолчанию, затем анонимно
-        android/android_vr (на IP хостинга они часто работают, когда web/tv
-        требуют вход), и только потом cookies — они быстро протухают и сами
-        провоцируют проверку «не бот».
+        Сначала анонимно клиентами yt-dlp по умолчанию (с PO Token, если
+        поднят bgutil), затем анонимно запасными клиентами, и только потом
+        cookies — да и то лишь если в них есть вход (LOGIN_INFO): анонимные
+        cookies сами провоцируют проверку «не бот».
         """
         attempts: list[tuple[bool, str | None]] = [(False, None)]
         attempts += [(False, client) for client in FALLBACK_CLIENTS]
-        if self.cookies or self.cookies_from_browser:
+        if self.cookies_authenticated():
             attempts.append((True, None))
         return attempts
 
@@ -422,6 +448,13 @@ class YtDlp:
             "youtube:player_skip=webpage"
             + (f";player_client={player_client}" if player_client else ""),
         ]
+        if self.pot_plugin_dir:
+            args += ["--plugin-dirs", self.pot_plugin_dir]
+        if self.pot_url:
+            args += [
+                "--extractor-args",
+                f"youtubepot-bgutilhttp:base_url={self.pot_url}",
+            ]
         if no_playlist:
             args.append("--no-playlist")
         if proxy is None:

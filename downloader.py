@@ -483,7 +483,10 @@ class YtDlp:
         """
         last: DownloadError | None = None
         for route in self._routes():
+            blocked_here = False
             for use_cookies, player_client in self._attempts():
+                if blocked_here and not (use_cookies and player_client is None):
+                    continue
                 cookie_copy = self._cookie_copy() if use_cookies else None
                 mode = self._mode_name(use_cookies, player_client)
                 try:
@@ -518,8 +521,10 @@ class YtDlp:
                 if isinstance(last, FinalError):
                     # Приватное видео, гео-блок и т.п. — повторять незачем.
                     raise last
+                if isinstance(last, BlockedError):
+                    blocked_here = True
                 # Проверка «не бот» или временная странность клиента —
-                # пробуем следующий клиент/режим.
+                # пробуем cookies (если есть) или следующий маршрут.
                 log.info(
                     "YouTube не отдал данные (%s, %s), пробую дальше",
                     route or "прямое подключение", mode,
@@ -671,6 +676,11 @@ class YtDlp:
         best_audio = max(audios, key=audio_rank) if audios else None
         if audio_only:
             return {"audio": best_audio} if best_audio else {}
+        # Для видео со звуком берём самый лёгкий mp4-audio (обычно itag 139,
+        # ~53 кбит/с): экономит десятки мегабайт и минуты на медленном WARP.
+        compact_audio = min(
+            audios, key=lambda f: (0 if str(f.get("type") or "").startswith("audio/mp4") else 1, int(f.get("bitrate") or 0)),
+        ) if audios else None
 
         def video_rank(item: dict) -> tuple:
             typ = str(item.get("type") or "")
@@ -687,8 +697,8 @@ class YtDlp:
         if not chosen and videos:
             chosen = videos  # у части роликов нет меток качества
         best_video = max(chosen, key=video_rank) if chosen else None
-        if best_video and best_audio:
-            return {"video": best_video, "audio": best_audio}
+        if best_video and compact_audio:
+            return {"video": best_video, "audio": compact_audio}
         muxed_ok = [f for f in muxed if not cls._invidious_height(f) or cls._invidious_height(f) <= limit] or muxed
         if muxed_ok:
             return {"muxed": max(muxed_ok, key=video_rank)}
@@ -1280,7 +1290,13 @@ class YtDlp:
         dest.mkdir(parents=True, exist_ok=True)
         last: DownloadError | None = None
         for route in self._routes():
+            blocked_here = False
             for use_cookies, player_client in self._attempts():
+                # Если IP уже упёрся в «Sign in to confirm you're not a bot»,
+                # другие анонимные клиенты с того же адреса смысла не имеют —
+                # остаётся только попытка с авторизованными cookies.
+                if blocked_here and not (use_cookies and player_client is None):
+                    continue
                 mode = self._mode_name(use_cookies, player_client)
                 try:
                     return await self._download_via(
@@ -1292,6 +1308,8 @@ class YtDlp:
                 except (BlockedError, SourceUnavailable) as exc:
                     if isinstance(exc, FinalError):
                         raise
+                    if isinstance(exc, BlockedError):
+                        blocked_here = True
                     # «Не бот» или временная странность клиента: пробуем
                     # другой клиент/cookies на этом же маршруте, затем
                     # следующий адрес.

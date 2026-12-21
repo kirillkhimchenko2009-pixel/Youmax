@@ -230,8 +230,9 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 out = await ytdlp._run("https://example.com", ["--dump-single-json"])
 
             self.assertEqual(out, b"{}")
-            # Анонимные попытки (клиенты по умолчанию и запасные), затем cookies.
-            self.assertEqual(len(calls), len(FALLBACK_CLIENTS) + 2)
+            # После «не бот» другие анонимные клиенты с того же IP не нужны —
+            # сразу переходим к cookies.
+            self.assertEqual(len(calls), 2)
             for call in calls[:-1]:
                 self.assertNotIn("--cookies", call)
                 self.assertNotIn("--cookies-from-browser", call)
@@ -297,8 +298,10 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(ytdlp, "_download_via", side_effect=fake_download_via):
                 path = await ytdlp.download("https://example.com", dest, max_bytes=1024)
         self.assertEqual(path, dest / "ok.mp4")
-        self.assertEqual(clients, [None, *FALLBACK_CLIENTS, None])
-        self.assertEqual(attempts, [False] * (len(FALLBACK_CLIENTS) + 1) + [True])
+        # После «Sign in to confirm you're not a bot» другие анонимные клиенты
+        # с того же IP не нужны — сразу пробуем cookies, затем запасной канал.
+        self.assertEqual(clients, [None, None])
+        self.assertEqual(attempts, [False, True])
 
     def test_anonymous_cookies_are_skipped_and_pot_args_passed(self) -> None:
         import tempfile

@@ -596,35 +596,57 @@ class YtDlp:
                 route is not None and route == self.proxy
                 and isinstance(last, BlockedError)
                 and detect_source(url) == "youtube"
+                and time.monotonic() < self._direct_blocked_until
             ):
-                # WARP уже упёрся в проверку «не бот»: прямой адрес Render
-                # почти наверняка тоже заблокирован — не тратим время.
+                # WARP уже упёрся в проверку «не бот», а прямой адрес недавно
+                # тоже не прошёл — не тратим время, сразу к Invidious.
                 break
         raise last or SourceUnavailable("yt-dlp не смог получить данные.")
 
     # --- резервный путь через Invidious (когда IP хостинга заблокирован) ---
 
+    def _http_proxies(self) -> list[str | None]:
+        """Порядок маршрутов для обычных HTTP-запросов (Invidious, CDN).
+
+        Прямой канал Render обычно в 2–4 раза быстрее WARP, а блокировка
+        YouTube не распространяется на сторонние домены. Поэтому если замер
+        показал, что direct быстрее, сначала идём напрямую, а через прокси —
+        только как запасной вариант.
+        """
+        if not self.proxy:
+            return [None]
+        if self._prefer_direct:
+            return [None, self.proxy]
+        return [self.proxy, None]
+
     async def _invidious_bases(self) -> list[str]:
         bases: list[str] = []
-        try:
-            async with httpx.AsyncClient(
-                timeout=6.0, follow_redirects=True, trust_env=False,
-                proxy=self.proxy,
-            ) as client:
-                response = await client.get(INVIDIOUS_INSTANCES_URL)
-            if response.status_code == 200:
-                for item in response.json():
-                    if not (
-                        isinstance(item, list) and len(item) >= 2
-                        and isinstance(item[1], dict)
-                    ):
-                        continue
-                    meta = item[1]
-                    uri = meta.get("uri")
-                    if meta.get("api") and meta.get("type") == "https" and uri:
-                        bases.append(str(uri).rstrip("/"))
-        except Exception as exc:  # noqa: BLE001
-            log.info("Список Invidious недоступен: %s: %s", type(exc).__name__, str(exc)[:160])
+        for proxy in self._http_proxies():
+            try:
+                async with httpx.AsyncClient(
+                    timeout=6.0, follow_redirects=True, trust_env=False,
+                    proxy=proxy,
+                ) as client:
+                    response = await client.get(INVIDIOUS_INSTANCES_URL)
+                if response.status_code == 200:
+                    for item in response.json():
+                        if not (
+                            isinstance(item, list) and len(item) >= 2
+                            and isinstance(item[1], dict)
+                        ):
+                            continue
+                        meta = item[1]
+                        uri = meta.get("uri")
+                        if meta.get("api") and meta.get("type") == "https" and uri:
+                            bases.append(str(uri).rstrip("/"))
+                if bases:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                log.info(
+                    "Список Invidious недоступен (%s): %s: %s",
+                    "напрямую" if proxy is None else "через прокси",
+                    type(exc).__name__, str(exc)[:160],
+                )
         if not bases:
             bases.append(INVIDIOUS_FALLBACK_BASE)
         # Список отсортирован по health; проверять все инстансы подряд
@@ -635,17 +657,22 @@ class YtDlp:
         self, base: str, path: str, params: dict[str, str] | None = None,
     ) -> dict:
         """Запрос к одному конкретному инстансу Invidious (без перебора)."""
-        try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(5.0, read=10.0),
-                follow_redirects=True, trust_env=False, verify=False,
-                headers=INVIDIOUS_HEADERS, proxy=self.proxy,
-            ) as client:
-                response = await client.get(base + path, params=params or {})
-        except Exception as exc:  # noqa: BLE001
+        last_exc: Exception | None = None
+        for proxy in self._http_proxies():
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(5.0, read=10.0),
+                    follow_redirects=True, trust_env=False, verify=False,
+                    headers=INVIDIOUS_HEADERS, proxy=proxy,
+                ) as client:
+                    response = await client.get(base + path, params=params or {})
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+        else:
             raise SourceUnavailable(
                 "Инстанс Invidious недоступен.",
-                f"{type(exc).__name__}: {str(exc)[:100]}",
+                f"{type(last_exc).__name__}: {str(last_exc)[:100]}",
             )
         if response.status_code != 200:
             raise SourceUnavailable(f"Инстанс Invidious ответил HTTP {response.status_code}.")
@@ -670,20 +697,32 @@ class YtDlp:
         last_error: object = None
         for base in bases[:6]:
             try:
-                async with httpx.AsyncClient(
-                    timeout=httpx.Timeout(6.0, read=12.0),
-                    follow_redirects=True, trust_env=False, verify=False,
-                    headers=INVIDIOUS_HEADERS, proxy=self.proxy,
-                ) as client:
-                    response = await client.get(base + path, params=params or {})
-                if response.status_code != 200:
-                    last_error = f"HTTP {response.status_code}"
-                    continue
-                data = response.json()
-                if not isinstance(data, dict):
-                    continue
-                if data.get("error"):
-                    last_error = str(data.get("error"))[:200]
+                data: dict | None = None
+                for proxy in self._http_proxies():
+                    try:
+                        async with httpx.AsyncClient(
+                            timeout=httpx.Timeout(6.0, read=12.0),
+                            follow_redirects=True, trust_env=False, verify=False,
+                            headers=INVIDIOUS_HEADERS, proxy=proxy,
+                        ) as client:
+                            response = await client.get(base + path, params=params or {})
+                    except Exception as exc:  # noqa: BLE001
+                        last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
+                        continue
+                    if response.status_code != 200:
+                        last_error = f"HTTP {response.status_code}"
+                        continue
+                    try:
+                        candidate = response.json()
+                    except ValueError:
+                        last_error = "не JSON"
+                        continue
+                    if not isinstance(candidate, dict) or candidate.get("error"):
+                        last_error = str((candidate or {}).get("error"))[:200]
+                        continue
+                    data = candidate
+                    break
+                if data is None:
                     continue
                 self._invidious_base = base
                 self._invidious_at = time.monotonic()
@@ -814,9 +853,9 @@ class YtDlp:
         total_expected = sum(int(f.get("clen") or 0) for f in formats.values())
         completed = 0
         paths: dict[str, Path] = {}
-        # Потоки local=true живут на самом инстансе, а с Render он доступен
-        # только через WARP-прокси; прямой адрес — запасной (если прокси нет).
-        proxies: list[str | None] = [self.proxy] if self.proxy else [None]
+        # Потоки local=true живут на самом инстансе; идём быстрым маршрутом
+        # (обычно напрямую с Render), а через WARP — только если не вышло.
+        proxies: list[str | None] = self._http_proxies()
         for label, fmt in formats.items():
             suffix = ".m4a" if label == "audio" else ".mp4"
             path = dest / f"{video_id}-{label}{suffix}"
@@ -1426,9 +1465,10 @@ class YtDlp:
                     or "завис" in str(getattr(last, "user_message", "") or "")
                 )
                 and detect_source(url) == "youtube"
+                and time.monotonic() < self._direct_blocked_until
             ):
-                # WARP уже упёрся в проверку «не бот» или завис: не тратим
-                # время на прямой адрес Render, сразу идём в Invidious.
+                # WARP уже упёрся в проверку «не бот» или завис, а прямой
+                # адрес недавно тоже не прошёл — сразу идём в Invidious.
                 log.info("WARP-маршрут не сработал — сразу пробую Invidious")
                 break
         if (
@@ -1582,7 +1622,10 @@ class YtDlp:
                 raise TooLarge(size, max_bytes, kind="аудио")
             # Видео сверх лимита не ошибка: бот отправит его обычным файлом.
             log.info("Видео больше лимита (%s > %s) — отправим файлом", human_size(size), human_size(max_bytes))
-        self.last_mode = mode or self._mode_name(use_cookies, player_client)
+        self.last_mode = (
+            (mode or self._mode_name(use_cookies, player_client))
+            + ("+direct" if route is None else "+warp")
+        )
         log.info("Скачано %s (%s), режим %s", path.name, human_size(size), self.last_mode)
         return path
 

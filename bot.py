@@ -129,7 +129,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.2.4-youmax"
+VERSION = "2.2.5-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"

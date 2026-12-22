@@ -195,6 +195,20 @@ class Store:
         self._bump_interest(user_id, kind, value, delta, time.time())
         self._db.commit()
 
+    def interest_entries(
+        self, user_id: int, limit: int = 100,
+    ) -> list[tuple[str, str, float, float]]:
+        """Все интересы (включая отрицательные) с временем: для алгоритма ленты."""
+        rows = self._db.execute(
+            "SELECT kind, value, weight, ts FROM interests WHERE user_id=? "
+            "ORDER BY ts DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [
+            (str(row[0]), str(row[1]), float(row[2]), float(row[3]))
+            for row in rows
+        ]
+
     def interests(
         self, user_id: int, kind: str | None = None, limit: int = 10,
     ) -> list[tuple[str, str, float]]:

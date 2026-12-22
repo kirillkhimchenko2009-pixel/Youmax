@@ -48,7 +48,7 @@ from catalog import CATEGORY_TITLES, Catalog
 
 import keepalive
 from models import FeedContext, Session
-from recommend import FEED_PAGE_SIZE, collect_personal
+from recommend import FEED_PAGE_SIZE, collect_personal, collect_similar
 from ui import (
     COVER_CAPTION_LIMIT,
     TEXT_LIMIT,
@@ -129,7 +129,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.2.6-youmax"
+VERSION = "2.2.7-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -317,6 +317,10 @@ class VideoBot:
         self._parents: dict[str, str] = {}
         # Персональная лента: кэш на 10 минут, чтобы не грузить Render Free.
         self._personal_cache: dict[int, tuple[float, list[MediaInfo], list[str]]] = {}
+        # Что уже показывали в «Для вас»: «Обновить» подбирает новое, а не
+        # повторяет те же пять роликов.
+        self._personal_seen: dict[int, list[str]] = {}
+        self._personal_turn: dict[int, int] = {}
         # Защита от двойных нажатий: активные скачивания и запросы в работе.
         self._active_jobs: set[tuple[int, str, str]] = set()
         self._pending_links: set[tuple[int, str]] = set()
@@ -357,6 +361,9 @@ class VideoBot:
             "not_interested": -4.0,
         }
         info = session.info if session else None
+        # «Не интересно» для одного ролика не должно занижать вес канала:
+        # пользователь явно выбрал «скрыть только этот ролик».
+        video_only = bool(extra.pop("video_only", False))
         payload: dict[str, Any] = {
             "video_id": (info.video_id if info else "") or str(extra.get("video_id") or ""),
             "title": (info.title if info else "") or str(extra.get("title") or ""),
@@ -364,9 +371,8 @@ class VideoBot:
             "query": str(extra.get("query") or ""),
             "category": str(extra.get("category") or ""),
         }
-        self._store.add_event(
-            user_id, kind, weight=weights.get(kind, 0.0), **payload,
-        )
+        weight = 0.0 if video_only else weights.get(kind, 0.0)
+        self._store.add_event(user_id, kind, weight=weight, **payload)
 
     def _feed_token(self, context: FeedContext) -> str:
         feed_id = uuid.uuid4().hex[:10]
@@ -536,6 +542,7 @@ class VideoBot:
             return
         if action == "refreshforyou":
             self._invalidate_personal(user_id)
+            self._personal_turn[user_id] = self._personal_turn.get(user_id, 0) + 1
             loading = await self._loading(target, "⏳ Обновляю ленту…")
             self._spawn(self._send_personal(target, edit_message_id=loading))
             return
@@ -699,12 +706,13 @@ class VideoBot:
                     self._store.hide(user_id, "video", session.info.video_id)
                 note = "Скрыто — буду реже показывать этот ролик"
                 what = "этот ролик и похожие"
+                self._remember(user_id, "not_interested", session, video_only=True)
             else:
                 if session.info.uploader:
                     self._store.hide(user_id, "channel", session.info.uploader)
                 note = "Канал скрыт — буду реже его показывать"
                 what = "этот канал и похожие ролики"
-            self._remember(user_id, "not_interested", session)
+                self._remember(user_id, "not_interested", session)
             self._invalidate_personal(user_id)
             await self._notify_callback(callback_id, note)
             await self._safe_render(
@@ -1905,10 +1913,28 @@ class VideoBot:
         cached = self._personal_cache.get(user_id)
         if cached and cached[0] > time.monotonic():
             return cached[1], cached[2]
+        seen_list = self._personal_seen.setdefault(user_id, [])
+        seen = set(seen_list)
+        variation = self._personal_turn.get(user_id, 0)
         items, reasons = await collect_personal(
-            self._store, self._catalog, self._ytdlp, user_id, limit=FEED_PAGE_SIZE,
+            self._store, self._catalog, self._ytdlp, user_id,
+            limit=FEED_PAGE_SIZE, exclude=seen, variation=variation,
         )
-        self._personal_cache[user_id] = (time.monotonic() + PERSONAL_TTL, items, reasons)
+        if not items and seen:
+            # Показали уже всё, что есть: начинаем круг заново.
+            seen_list.clear()
+            items, reasons = await collect_personal(
+                self._store, self._catalog, self._ytdlp, user_id,
+                limit=FEED_PAGE_SIZE, variation=variation,
+            )
+        for item in items:
+            key = item.video_id or item.url
+            if key and key not in seen_list:
+                seen_list.append(key)
+        del seen_list[:-200]
+        self._personal_cache[user_id] = (
+            time.monotonic() + PERSONAL_TTL, items, reasons,
+        )
         return items, reasons
 
     async def _send_personal(
@@ -2086,10 +2112,20 @@ class VideoBot:
             )
             return
         try:
-            items = await self._ytdlp.recommendations(video_id, limit=FEED_PAGE_SIZE)
+            items = await collect_similar(
+                self._store, self._catalog, self._ytdlp,
+                self._user_id(target),
+                video_id=video_id,
+                title=session.info.title,
+                uploader=session.info.uploader,
+                limit=FEED_PAGE_SIZE,
+            )
         except DownloadError as exc:
             items = []
             log.info("Рекомендации не получены: %s", exc.details or exc)
+        except Exception:  # noqa: BLE001
+            items = []
+            log.exception("Не удалось собрать похожие видео")
         title = f"🎬 Похожее на «{html.escape(session.info.title)}»" if items else (
             "😔 Похожие видео не нашлись. Попробуйте поиск по названию:"
         )

@@ -144,6 +144,24 @@ class Catalog:
         except DownloadError:
             return []
 
+    async def recommendations(self, video_id: str, limit: int = 8) -> list[MediaInfo]:
+        """«Похожие» с кэшем: YouTube-микс тяжёлый, а один ролик смотрят повторно."""
+        if not video_id:
+            return []
+
+        def fetch() -> Awaitable[list[MediaInfo]]:
+            return self._ytdlp.recommendations(video_id, limit)
+
+        key = f"rec|{video_id}|{limit}"
+        try:
+            return await self._cached(key, fetch)
+        except DownloadError:
+            stale = self._cache.get(key)
+            if stale and stale.value:
+                stale.expires = time.monotonic() + self._ttl
+                return stale.value
+            return []
+
     async def comments(self, video_url: str, limit: int = 8) -> list[dict[str, str]]:
         """Комментарии без кэша? Нет: они тяжёлые, кэшируем отдельно."""
 

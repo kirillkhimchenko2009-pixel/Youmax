@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import os
@@ -750,6 +751,9 @@ class FakeYtDlp:
         path.write_bytes(b"x" * 1024)
         return path
 
+    async def recommendations(self, video_id, limit=8):
+        return []
+
 
 class JobTests(unittest.IsolatedAsyncioTestCase):
     async def test_job_uploads_and_edits_message(self) -> None:
@@ -1123,6 +1127,12 @@ class UiFlowTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertTrue(bot._store.is_hidden(5, "video", "v1"))
             self.assertFalse(bot._store.is_hidden(5, "channel", "Канал"))
+            # Скрытие только ролика не занижает вес канала.
+            channel_weights = [
+                weight for kind, value, weight, _ts in bot._store.interest_entries(5)
+                if kind == "channel" and value == "Канал"
+            ]
+            self.assertTrue(all(weight >= 0 for weight in channel_weights))
 
             await bot._on_callback({
                 "callback": {"payload": "notintc|s1", "callback_id": "cb3"},
@@ -1415,6 +1425,27 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             # Уже установленный бинарник возвращается без скачивания.
             self.assertEqual(ensure_deno(root), target)
 
+    async def test_recommendations_are_cached(self) -> None:
+        ytdlp = YtDlp("yt-dlp")
+        catalog = Catalog(ytdlp, ttl_seconds=60)
+        calls = {"n": 0}
+
+        async def fake_rec(video_id, limit=8):
+            calls["n"] += 1
+            return [MediaInfo(url="https://youtu.be/r", title="Похожее", video_id="r")]
+
+        with patch.object(ytdlp, "recommendations", side_effect=fake_rec):
+            first = await catalog.recommendations("v1", limit=5)
+            second = await catalog.recommendations("v1", limit=5)
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual([item.video_id for item in first], ["r"])
+        self.assertEqual([item.video_id for item in second], ["r"])
+
+    async def test_recommendations_failure_returns_empty(self) -> None:
+        catalog = Catalog(YtDlp("yt-dlp"), ttl_seconds=60)
+        with patch.object(catalog._ytdlp, "recommendations", side_effect=DownloadError("нет")):
+            self.assertEqual(await catalog.recommendations("v1"), [])
+
     async def test_shorts_feed_uses_hashtag_and_falls_back_to_search(self) -> None:
         ytdlp = YtDlp("yt-dlp")
         catalog = Catalog(ytdlp, ttl_seconds=60)
@@ -1491,6 +1522,130 @@ class KeepAliveTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecommendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_decay_reduces_old_interest(self) -> None:
+        from recommend import _decay
+
+        now = 100 * 86400.0
+        fresh = _decay(4.0, now, now)
+        old = _decay(4.0, now - 42 * 86400.0, now)
+        self.assertAlmostEqual(fresh, 4.0)
+        self.assertAlmostEqual(old, 1.0, places=2)
+
+    async def test_collect_personal_limits_one_channel_and_excludes_seen(self) -> None:
+        from recommend import collect_personal
+        from store import Store
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = Store(Path(tmp) / "youmax.db")
+            store.add_event(7, "like", video_id="v0", channel="Любимый", weight=3.0)
+            channel_items = [
+                MediaInfo(url=f"https://youtu.be/c{i}", title=f"Канал {i}",
+                          uploader="Любимый", video_id=f"c{i}")
+                for i in range(4)
+            ]
+            filler = [
+                MediaInfo(url=f"https://youtu.be/f{i}", title=f"Разное {i}",
+                          uploader=f"Автор {i}", video_id=f"f{i}")
+                for i in range(6)
+            ]
+            catalog = FakeCatalog(trending_items=filler, channel_items={"Любимый": channel_items})
+            items, _reasons = await collect_personal(
+                store, catalog, FakeSearchYtDlp(), 7, limit=5,
+            )
+            self.assertEqual(len(items), 5)
+            self.assertLessEqual(
+                sum(1 for item in items if item.uploader == "Любимый"), 2,
+            )
+            first_ids = {item.video_id for item in items}
+            items2, _ = await collect_personal(
+                store, catalog, FakeSearchYtDlp(), 7, limit=5, exclude=first_ids,
+            )
+            self.assertFalse(first_ids & {item.video_id for item in items2})
+
+    async def test_collect_personal_ranks_by_keyword_match(self) -> None:
+        from recommend import collect_personal
+
+        class SearchYtDlp(FakeYtDlp):
+            async def search(self, query, limit=6, page=1):
+                return [
+                    MediaInfo(url="https://youtu.be/p", title="Политика и новости",
+                              uploader="Новости", video_id="p"),
+                    MediaInfo(url="https://youtu.be/k", title="Смешные котики дома",
+                              uploader="Питомцы", video_id="k"),
+                ]
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = Store(Path(tmp) / "youmax.db")
+            store.add_event(7, "search", query="животные")
+            store.add_history(7, {
+                "video_id": "old", "title": "Котики играют", "channel": "Питомцы",
+                "url": "https://youtu.be/old",
+            })
+            store.add_liked(7, {
+                "video_id": "old", "title": "Котики играют", "channel": "Питомцы",
+                "url": "https://youtu.be/old",
+            })
+            catalog = FakeCatalog(trending_items=[], channel_items={"Питомцы": []})
+            items, _ = await collect_personal(
+                store, catalog, SearchYtDlp(), 7, limit=2,
+            )
+            self.assertEqual(items[0].video_id, "k")
+
+    async def test_collect_similar_skips_hidden_watched_and_current(self) -> None:
+        from recommend import collect_similar
+
+        class RecYtDlp(FakeYtDlp):
+            async def recommendations(self, video_id, limit=8):
+                return [
+                    MediaInfo(url="https://youtu.be/v0", title="Текущее", uploader="A", video_id="v0"),
+                    MediaInfo(url="https://youtu.be/h", title="Скрытое", uploader="A", video_id="h"),
+                    MediaInfo(url="https://youtu.be/w", title="Просмотренное", uploader="A", video_id="w"),
+                    MediaInfo(url="https://youtu.be/n1", title="Новое 1", uploader="A", video_id="n1"),
+                    MediaInfo(url="https://youtu.be/n2", title="Новое 2", uploader="B", video_id="n2"),
+                    MediaInfo(url="https://youtu.be/n3", title="Новое 3", uploader="B", video_id="n3"),
+                    MediaInfo(url="https://youtu.be/n4", title="Новое 4", uploader="C", video_id="n4"),
+                ]
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = Store(Path(tmp) / "youmax.db")
+            store.hide(7, "video", "h")
+            store.hide(7, "channel", "Скрытый")
+            store.add_history(7, {
+                "video_id": "w", "title": "Просмотренное", "channel": "A",
+                "url": "https://youtu.be/w",
+            })
+            items = await collect_similar(
+                store, FakeCatalog(), RecYtDlp(), 7,
+                video_id="v0", title="Текущее", limit=3,
+            )
+            ids = [item.video_id for item in items]
+            self.assertEqual(len(ids), 3)
+            for forbidden in ("v0", "h", "w"):
+                self.assertNotIn(forbidden, ids)
+
+    async def test_personal_refresh_rotates_items(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            trending = [
+                MediaInfo(url=f"https://youtu.be/v{i}", title=f"Ролик {i}",
+                          uploader=f"Автор {i}", video_id=f"v{i}")
+                for i in range(10)
+            ]
+            bot = _make_bot(tmp, api, catalog=FakeCatalog(trending_items=trending))
+            await bot._send_personal({"user_id": 5})
+            first = {item.video_id for item in bot._personal_cache[5][1]}
+            self.assertEqual(len(first), 5)
+            await bot._on_callback({
+                "callback": {"payload": "refreshforyou", "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            pending = list(bot._tasks)
+            if pending:
+                await asyncio.gather(*pending)
+            second = {item.video_id for item in bot._personal_cache[5][1]}
+            self.assertEqual(len(second), 5)
+            self.assertFalse(first & second)
+
     async def test_collect_personal_explains_and_skips_hidden(self) -> None:
         from recommend import collect_personal
         from store import Store

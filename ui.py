@@ -11,7 +11,7 @@ import re
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, urlparse
 
-from downloader import MediaInfo, detect_source
+from downloader import MediaInfo, bitrate_for_height, detect_source
 from models import Session
 
 TEXT_LIMIT = 4000
@@ -160,11 +160,10 @@ _short_button = short_button
 
 
 def estimated_size_mb(info: MediaInfo, height: int) -> int:
-    """Та же грубая оценка, что и в MediaInfo, но для конкретного качества."""
+    """Та же оценка, что и в MediaInfo, но для конкретного качества."""
     if not info.duration:
         return 0
-    bitrate = 1.5 if height >= 1080 else 1.0 if height >= 720 else 0.6 if height >= 480 else 0.35
-    return int(info.duration * bitrate * 1024 * 1024 / 8 / 1024 / 1024)
+    return int(info.duration * bitrate_for_height(height) * 1024 * 1024 / 8 / 1024 / 1024)
 
 
 def build_card(

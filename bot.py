@@ -129,7 +129,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.2.5-youmax"
+VERSION = "2.2.6-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -317,6 +317,25 @@ class VideoBot:
         self._parents: dict[str, str] = {}
         # Персональная лента: кэш на 10 минут, чтобы не грузить Render Free.
         self._personal_cache: dict[int, tuple[float, list[MediaInfo], list[str]]] = {}
+        # Защита от двойных нажатий: активные скачивания и запросы в работе.
+        self._active_jobs: set[tuple[int, str, str]] = set()
+        self._pending_links: set[tuple[int, str]] = set()
+        self._pending_searches: set[tuple[int, str]] = set()
+
+    async def _notify_callback(self, callback_id: str, note: str) -> None:
+        """Одно всплывающее уведомление на нажатие кнопки."""
+        if callback_id:
+            with contextlib.suppress(MaxApiError):
+                await self._api.answer_callback(callback_id, notification=note)
+
+    async def _loading(self, target: dict[str, int], text: str) -> str | None:
+        """Сразу показать «Ищу…/Загружаю…» и вернуть id сообщения для правки."""
+        try:
+            message = await self._api.send_message(**target, text=text)
+        except MaxApiError:
+            return None
+        mid = (message.get("body") or {}).get("mid") if isinstance(message, Mapping) else None
+        return str(mid) if mid else None
 
     def _user_id(self, target: Mapping[str, int]) -> int:
         return int(target.get("user_id") or target.get("chat_id") or 0)
@@ -382,15 +401,20 @@ class VideoBot:
         elif name == "find":
             await self._send_find(target)
         elif name == "foryou":
-            self._spawn(self._send_personal(target))
+            loading = await self._loading(target, "⏳ Собираю ленту «Для вас»…")
+            self._spawn(self._send_personal(target, edit_message_id=loading))
         elif name == "library":
             await self._send_library(target)
         elif name == "trend":
             category = arg or "all"
             page = int(extra) if extra.isdigit() else 1
-            self._spawn(self._send_trending(target, category, page=page))
+            loading = await self._loading(target, "⏳ Загружаю тренды…")
+            self._spawn(self._send_trending(
+                target, category, page=page, edit_message_id=loading,
+            ))
         elif name == "shorts":
-            self._spawn(self._send_shorts(target))
+            loading = await self._loading(target, "⏳ Загружаю Shorts…")
+            self._spawn(self._send_shorts(target, edit_message_id=loading))
         elif name == "search":
             await self._send_search_prompt(target)
         elif name == "settings":
@@ -483,14 +507,19 @@ class VideoBot:
         if not target.get("chat_id") and not target.get("user_id"):
             return
         callback_id = str(callback.get("callback_id") or "")
-        if callback_id:
-            with contextlib.suppress(MaxApiError):
-                await self._api.answer_callback(callback_id, notification="Принято")
-
         parts = payload.split("|")
         action = parts[0]
         sid = parts[1] if len(parts) > 1 else ""
         value = parts[2] if len(parts) > 2 else None
+        # Действия, которые сами показывают одно понятное уведомление,
+        # не должны получать второе «Принято».
+        self_answered = {
+            "sub", "like", "later", "notintv", "notintc",
+        }
+        if callback_id and action not in self_answered:
+            # Просто закрываем «крутилку» на кнопке, без текста.
+            with contextlib.suppress(MaxApiError):
+                await self._api.answer_callback(callback_id)
         user_id = self._user_id(target)
         if action == "goto":
             await self._screen(target, payload.split("|", 1)[1] if "|" in payload else "home")
@@ -502,11 +531,13 @@ class VideoBot:
             await self._api.send_message(**target, text=HINT_TEXT, keyboard=hint_keyboard())
             return
         if action == "foryou":
-            self._spawn(self._send_personal(target))
+            loading = await self._loading(target, "⏳ Собираю ленту «Для вас»…")
+            self._spawn(self._send_personal(target, edit_message_id=loading))
             return
         if action == "refreshforyou":
             self._invalidate_personal(user_id)
-            self._spawn(self._send_personal(target))
+            loading = await self._loading(target, "⏳ Обновляю ленту…")
+            self._spawn(self._send_personal(target, edit_message_id=loading))
             return
         if action == "find":
             await self._send_find(target)
@@ -517,10 +548,14 @@ class VideoBot:
         if action in {"trend", "trendpage"}:
             category = sid or "all"
             page = int(value or 1) if action == "trendpage" else 1
-            self._spawn(self._send_trending(target, category, page=page))
+            loading = await self._loading(target, "⏳ Загружаю тренды…")
+            self._spawn(self._send_trending(
+                target, category, page=page, edit_message_id=loading,
+            ))
             return
         if action == "shorts":
-            self._spawn(self._send_shorts(target))
+            loading = await self._loading(target, "⏳ Загружаю Shorts…")
+            self._spawn(self._send_shorts(target, edit_message_id=loading))
             return
         if action == "library":
             self._spawn(self._send_library(target))
@@ -557,10 +592,19 @@ class VideoBot:
             self._invalidate_personal(user_id)
             await self._send_interests(target, edit_message_id=message_id)
             return
+        if action == "hiddenlist":
+            await self._send_hidden(target, edit_message_id=message_id)
+            return
+        if action == "unhide":
+            if sid and value:
+                self._store.unhide(user_id, sid, value)
+                self._invalidate_personal(user_id)
+            await self._send_hidden(target, edit_message_id=message_id)
+            return
         if action == "clearhidden":
             self._store.clear_hidden(user_id)
             self._invalidate_personal(user_id)
-            await self._send_interests(target, edit_message_id=message_id)
+            await self._send_hidden(target, edit_message_id=message_id)
             return
         if action == "clearhistory":
             self._store.clear_history(user_id)
@@ -575,23 +619,34 @@ class VideoBot:
             )
             return
         if action == "chid":
-            self._spawn(self._send_channel_id(target, sid, value or ""))
+            loading = await self._loading(target, "⏳ Открываю канал…")
+            self._spawn(self._send_channel_id(
+                target, sid, value or "", edit_message_id=loading,
+            ))
             return
         if action == "sub":
             channel_id = sid
             subscribed = self._store.is_subscribed(user_id, channel_id)
             if subscribed:
                 self._store.unsubscribe(user_id, channel_id)
-                note = "❌ Подписка отключена"
+                note = "Подписка отключена"
+                subscribed = False
             else:
                 self._store.subscribe(user_id, channel_id, value or "")
-                note = "✅ Подписка включена — буду присылать новые видео"
+                note = "Подписка включена — буду присылать новые видео"
+                subscribed = True
                 if value:
                     self._store.bump_interest(user_id, "channel", value, 0.5)
             self._invalidate_personal(user_id)
-            if callback_id:
-                with contextlib.suppress(MaxApiError):
-                    await self._api.answer_callback(callback_id, notification=note)
+            body = (message.get("body") or {}) if isinstance(message, Mapping) else {}
+            body_text = str(body.get("text") or "")
+            if body_text.startswith("📺 <b>Подписки</b>"):
+                await self._notify_callback(callback_id, note)
+                await self._send_subscriptions(target, user_id, edit_message_id=message_id)
+            else:
+                await self._edit_sub_callback(
+                    callback_id, message, channel_id, subscribed, note,
+                )
             return
         session = self._sessions.get(sid)
         if session is None:
@@ -613,30 +668,48 @@ class VideoBot:
         elif action == "quality":
             await self._send_quality(target, session)
         elif action == "rel":
-            await self._send_recommendations(target, session)
+            loading = await self._loading(target, "⏳ Подбираю похожие…")
+            self._spawn(self._send_recommendations(
+                target, session, edit_message_id=loading,
+            ))
         elif action == "watch":
+            key = self._job_key(target, session, audio=False)
+            if not self._launch_job(
+                key, target, None, session,
+                height=self._pick_watch_height(session), audio=False,
+            ):
+                await self._notify_callback(callback_id, "⏳ Уже скачиваю этот ролик, подождите…")
+                return
             self._remember(user_id, "watch", session)
-            message_id = None
-            self._spawn(self._run_job(target, message_id, session, height=self._pick_watch_height(session), audio=False))
         elif action == "cm":
             self._remember(user_id, "comment", session)
             self._spawn(self._send_comments(target, session))
         elif action == "chan":
             self._remember(user_id, "channel", session)
-            self._spawn(self._send_channel(target, session))
+            loading = await self._loading(target, "⏳ Открываю канал…")
+            self._spawn(self._send_channel(
+                target, session, edit_message_id=loading,
+            ))
         elif action == "notint":
-            if session.info.video_id:
-                self._store.hide(user_id, "video", session.info.video_id)
-            if session.info.uploader:
-                self._store.hide(user_id, "channel", session.info.uploader)
+            await self._send_notint_choice(target, session)
+            return
+        elif action in {"notintv", "notintc"}:
+            if action == "notintv":
+                if session.info.video_id:
+                    self._store.hide(user_id, "video", session.info.video_id)
+                note = "Скрыто — буду реже показывать этот ролик"
+                what = "этот ролик и похожие"
+            else:
+                if session.info.uploader:
+                    self._store.hide(user_id, "channel", session.info.uploader)
+                note = "Канал скрыт — буду реже его показывать"
+                what = "этот канал и похожие ролики"
             self._remember(user_id, "not_interested", session)
             self._invalidate_personal(user_id)
-            if callback_id:
-                with contextlib.suppress(MaxApiError):
-                    await self._api.answer_callback(callback_id, notification="Скрыто — буду реже показывать такое")
-            await self._api.send_message(
-                **target,
-                text="🚫 <b>Скрыто.</b> Буду реже показывать этот канал и похожие ролики.",
+            await self._notify_callback(callback_id, note)
+            await self._safe_render(
+                target, message_id,
+                f"🚫 <b>Скрыто.</b> Буду реже показывать {what}.",
                 keyboard=[[
                     {"type": "callback", "text": "▶ Для вас", "payload": "foryou"},
                     {"type": "callback", "text": "🏠 Меню", "payload": "home"},
@@ -648,15 +721,14 @@ class VideoBot:
                 if self._store.in_saved(user_id, session.info.video_id):
                     self._store.remove_saved(user_id, session.info.video_id)
                     self._store.bump_interest(user_id, "channel", session.info.uploader, -1.0)
-                    note = "💾 Убрал из «Смотреть позже»"
+                    note = "Убрано из «Позже»"
                 else:
                     self._store.add_saved(user_id, video_item)
                     self._remember(user_id, "save", session)
-                    note = "💾 Сохранено в «Смотреть позже»"
+                    note = "Сохранено в «Позже»"
                 self._invalidate_personal(user_id)
-                if callback_id:
-                    with contextlib.suppress(MaxApiError):
-                        await self._api.answer_callback(callback_id, notification=note)
+                await self._send_card(target, session, edit_message_id=message_id)
+                await self._notify_callback(callback_id, note)
             else:
                 await self._api.send_message(**target, text="💾 Этот ролик нельзя сохранить.")
             return
@@ -665,15 +737,14 @@ class VideoBot:
                 if self._store.in_liked(user_id, session.info.video_id):
                     self._store.remove_liked(user_id, session.info.video_id)
                     self._store.bump_interest(user_id, "channel", session.info.uploader, -1.5)
-                    note = "❤ Убрал из «Понравившихся»"
+                    note = "Убрано из избранного"
                 else:
                     self._store.add_liked(user_id, video_item)
                     self._remember(user_id, "like", session)
-                    note = "❤ Добавлено в «Понравившиеся»"
+                    note = "Добавлено в избранное"
                 self._invalidate_personal(user_id)
-                if callback_id:
-                    with contextlib.suppress(MaxApiError):
-                        await self._api.answer_callback(callback_id, notification=note)
+                await self._send_card(target, session, edit_message_id=message_id)
+                await self._notify_callback(callback_id, note)
             else:
                 await self._api.send_message(**target, text="❤ Этот ролик нельзя лайкнуть.")
             return
@@ -690,11 +761,21 @@ class VideoBot:
                 self._store.set_quality(user_id, height)
             else:
                 height = self._store.quality(user_id)
+            key = self._job_key(target, session, audio=False)
+            if not self._launch_job(
+                key, target, message_id, session, height=height, audio=False,
+            ):
+                await self._notify_callback(callback_id, "⏳ Уже скачиваю этот ролик, подождите…")
+                return
             self._remember(user_id, "download", session)
-            self._spawn(self._run_job(target, message_id, session, height=height, audio=False))
         elif action == "au":
+            key = self._job_key(target, session, audio=True)
+            if not self._launch_job(
+                key, target, message_id, session, height=None, audio=True,
+            ):
+                await self._notify_callback(callback_id, "⏳ Уже скачиваю аудио, подождите…")
+                return
             self._remember(user_id, "download", session)
-            self._spawn(self._run_job(target, message_id, session, height=None, audio=True))
         else:
             log.info("Неизвестное действие кнопки: %s", payload)
 
@@ -702,32 +783,50 @@ class VideoBot:
 
     async def _show_card(self, target: dict[str, int], link: str) -> None:
         record_event("link", link)
+        user_key = self._user_id(target)
+        pending_key = (user_key, link)
+        if pending_key in self._pending_links:
+            with contextlib.suppress(MaxApiError):
+                await self._api.send_message(
+                    **target, text="⏳ Уже загружаю эту ссылку, подождите…",
+                )
+            return
+        self._pending_links.add(pending_key)
+        progress_id = await self._loading(target, "⏳ Загружаю информацию о ролике…")
         try:
-            info = await asyncio.wait_for(self._ytdlp.probe(link), timeout=120)
-        except asyncio.TimeoutError:
-            await self._api.send_message(
-                **target,
-                text="Источник слишком долго отвечает. Попробуйте позже.",
-                keyboard=[[{"type": "link", "text": "🔗 Открыть ссылку", "url": link}]],
-            )
-            return
-        except DownloadError as exc:
-            # Приватное, удалённое, гео-заблокированное видео и т.п.: метаданных
-            # нет, но ссылку показать можно — пользователь откроет её сам.
-            log.info("Не удалось получить метаданные: %s", exc.details or exc)
-            record_event("probe-fail", link, exc)
-            await self._send_unavailable(target, link, exc.user_message)
-            return
-        record_event("probe-ok", link, mode=getattr(self._ytdlp, "last_mode", ""))
-        if info.video_id and info.title:
-            self._titles[info.video_id] = info.title
-        session = self._new_session(link, info)
-        user_id = target.get("user_id") or target.get("chat_id") or 0
-        if user_id:
-            self._record_view(int(user_id), session)
-        await self._send_card(target, session)
+            try:
+                info = await asyncio.wait_for(self._ytdlp.probe(link), timeout=65)
+            except asyncio.TimeoutError:
+                await self._render(
+                    target, progress_id,
+                    "Источник слишком долго отвечает. Попробуйте позже.",
+                    keyboard=[[{"type": "link", "text": "🔗 Открыть ссылку", "url": link}]],
+                )
+                return
+            except DownloadError as exc:
+                # Приватное, удалённое, гео-заблокированное видео и т.п.: метаданных
+                # нет, но ссылку показать можно — пользователь откроет её сам.
+                log.info("Не удалось получить метаданные: %s", exc.details or exc)
+                record_event("probe-fail", link, exc)
+                await self._send_unavailable(
+                    target, link, exc.user_message, edit_message_id=progress_id,
+                )
+                return
+            record_event("probe-ok", link, mode=getattr(self._ytdlp, "last_mode", ""))
+            if info.video_id and info.title:
+                self._titles[info.video_id] = info.title
+            session = self._new_session(link, info)
+            user_id = target.get("user_id") or target.get("chat_id") or 0
+            if user_id:
+                self._record_view(int(user_id), session)
+            await self._send_card(target, session, edit_message_id=progress_id)
+        finally:
+            self._pending_links.discard(pending_key)
 
-    async def _send_unavailable(self, target: dict[str, int], link: str, reason: str) -> None:
+    async def _send_unavailable(
+        self, target: dict[str, int], link: str, reason: str,
+        *, edit_message_id: str | None = None,
+    ) -> None:
         """Fallback, когда карточку собрать не из чего.
 
         Бот не может показать видео, которое yt-dlp не видит (приватное,
@@ -743,7 +842,9 @@ class VideoBot:
             {"type": "callback", "text": "⬅️ Другая ссылка", "payload": "home"},
             {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
         ]]
-        await self._api.send_message(**target, text=text[:TEXT_LIMIT], keyboard=keyboard)
+        await self._safe_render(
+            target, edit_message_id, text[:TEXT_LIMIT], keyboard=keyboard,
+        )
 
     async def _send_card(
         self,
@@ -752,12 +853,13 @@ class VideoBot:
         *,
         back: str | None = None,
         edit_message_id: str | None = None,
-    ) -> None:
+    ) -> str | None:
         """Карточка одним сообщением: обложка + текст + кнопки.
 
         Раньше обложка и карточка приходили двумя сообщениями и терялись в
         чате. Теперь это одно сообщение: если MAX не принял обложку, шлём
         следующий вариант, а в крайнем случае — текст с кнопками без картинки.
+        Возвращает id сообщения карточки.
         """
         user_id = self._user_id(target)
         video_id = session.info.video_id or ""
@@ -772,29 +874,42 @@ class VideoBot:
         if user_key:
             self._last_session[int(user_key)] = session.sid
         if edit_message_id:
-            with contextlib.suppress(MaxApiError):
+            # Обновляем ту же карточку (лайк/«Позже»/результат поиска),
+            # по возможности сохраняя обложку.
+            for url in cover_urls(session.info):
+                try:
+                    await self._api.edit_message(
+                        edit_message_id, text=text,
+                        attachments=[cover_attachment(url)], keyboard=keyboard,
+                    )
+                    return edit_message_id
+                except MaxApiError as exc:
+                    log.info("Обложка при правке не принята (%s), пробую следующую", exc)
+            try:
                 await self._api.edit_message(edit_message_id, text=text, keyboard=keyboard)
-                return
-        sent = False
+                return edit_message_id
+            except MaxApiError as exc:
+                log.info("edit_message карточки не удался (%s), отправляю новую", exc)
         for url in cover_urls(session.info):
             try:
-                await self._api.send_message(
+                message = await self._api.send_message(
                     **target, text=text, attachments=[cover_attachment(url)], keyboard=keyboard,
                 )
-                sent = True
-                break
+                mid = (message.get("body") or {}).get("mid") if isinstance(message, Mapping) else None
+                return str(mid) if mid else None
             except MaxApiError as exc:
                 log.info("Обложка %s не принята (%s), пробую следующую", url, exc)
-        if sent:
-            return
         try:
-            await self._api.send_message(**target, text=text, keyboard=keyboard)
+            message = await self._api.send_message(**target, text=text, keyboard=keyboard)
+            mid = (message.get("body") or {}).get("mid") if isinstance(message, Mapping) else None
+            return str(mid) if mid else None
         except MaxApiError as exc:
             log.warning("Карточка не отправилась: %s", exc)
             await self._api.send_message(
                 **target,
                 text=f"😔 Не удалось показать карточку. Откройте видео по ссылке: {html.escape(watch_url(session))}",
             )
+            return None
 
     async def _send_cover(self, target: dict[str, int], session: Session) -> bool:
         """Отправить обложку максимального разрешения отдельным image-вложением.
@@ -834,7 +949,19 @@ class VideoBot:
         upload_started = 0.0
         upload_spent = 0.0
         try:
-            await self._safe_render(target, message_id, f"⏳ Скачиваю {label}…")
+            hint = ""
+            if not audio and not section and height and session.info.duration:
+                estimate = MediaInfo(
+                    url=session.info.url, title=session.info.title,
+                    duration=session.info.duration, heights=[height],
+                    source=session.info.source,
+                )
+                if estimate.will_be_too_large(self._settings.max_video_mb):
+                    hint = "\n📦 Ролик большой — пришлю его файлом, не в плеере."
+            # Одна плашка на всю загрузку: если сообщения ещё нет — создаём
+            # и запоминаем его id, чтобы потом заменить на «✅ Готово».
+            start_text = f"⏳ Скачиваю {label}…{hint}"
+            message_id = await self._safe_render(target, message_id, start_text) or message_id
             download_started = time.monotonic()
             async with self._semaphore:
                 path = await self._fetch(
@@ -1002,9 +1129,13 @@ class VideoBot:
                 text="✂ Сначала откройте ролик — пришлите ссылку или найдите поиском.",
             )
             return
-        self._spawn(self._run_job(
-            target, None, session, height=None, audio=False, section=(start, end),
-        ))
+        key = self._job_key(target, session, audio=False, section=(start, end))
+        if not self._launch_job(
+            key, target, None, session, height=None, audio=False, section=(start, end),
+        ):
+            await self._api.send_message(
+                **target, text="⏳ Этот фрагмент уже скачивается, подождите…",
+            )
 
     # --- служебное ---------------------------------------------------------
 
@@ -1095,9 +1226,53 @@ class VideoBot:
             )
             if not candidate.estimated_bytes() or not candidate.will_be_too_large(limit_mb):
                 return height
-        # Даже оценка сверху в лимит не влезает — пробуем 720p как есть:
-        # слишком большой файл MAX всё равно уйдёт документом.
-        return WATCH_HEIGHT
+        # Даже 360p по оценке не влезает — берём его как минимальный
+        # разумный вариант: возможно, реальный файл всё же влезет в плеер.
+        return WATCH_FALLBACK[-1]
+
+    def _job_key(
+        self, target: Mapping[str, int], session: Session, *, audio: bool,
+        section: tuple[str, str] | None = None,
+    ) -> tuple[int, str, str]:
+        user_key = self._user_id(target)
+        video_key = session.info.video_id or session.sid
+        if audio:
+            kind = "audio"
+        elif section:
+            kind = f"section:{section[0]}-{section[1]}"
+        else:
+            kind = "video"
+        return (user_key, video_key, kind)
+
+    def _launch_job(
+        self,
+        key: tuple[int, str, str],
+        target: dict[str, int],
+        message_id: str | None,
+        session: Session,
+        *,
+        height: int | None,
+        audio: bool,
+        section: tuple[str, str] | None = None,
+    ) -> bool:
+        """Запустить загрузку, если такая же уже не идёт. False — уже занято."""
+        if key in self._active_jobs:
+            return False
+        # Занимаем ключ синхронно, до создания задачи, чтобы два быстрых
+        # нажатия подряд не запустили две загрузки.
+        self._active_jobs.add(key)
+
+        async def runner() -> None:
+            try:
+                await self._run_job(
+                    target, message_id, session,
+                    height=height, audio=audio, section=section,
+                )
+            finally:
+                self._active_jobs.discard(key)
+
+        self._spawn(runner())
+        return True
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -1177,20 +1352,28 @@ class VideoBot:
         *,
         attachments: Sequence[Mapping[str, Any]] | None = None,
         keyboard: Sequence[Sequence[Mapping[str, Any]]] | None = None,
-    ) -> None:
+    ) -> str | None:
+        """Правит сообщение на месте или шлёт новое. Возвращает id сообщения."""
         if message_id:
             try:
                 await self._api.edit_message(message_id, text=text, attachments=attachments, keyboard=keyboard)
-                return
+                return message_id
             except MaxApiError as exc:
                 log.info("edit_message не удался (%s), отправляю новое сообщение", exc)
-        await self._api.send_message(**target, text=text, attachments=attachments, keyboard=keyboard)
+        message = await self._api.send_message(
+            **target, text=text, attachments=attachments, keyboard=keyboard,
+        )
+        mid = (message.get("body") or {}).get("mid") if isinstance(message, Mapping) else None
+        return str(mid) if mid else None
 
-    async def _safe_render(self, *args: Any, **kwargs: Any) -> None:
+    async def _safe_render(
+        self, target: dict[str, int], message_id: str | None, text: str, **kwargs: Any,
+    ) -> str | None:
         try:
-            await self._render(*args, **kwargs)
+            return await self._render(target, message_id, text, **kwargs)
         except MaxApiError as exc:
             log.info("Не удалось обновить сообщение: %s", exc)
+            return message_id
 
     async def _send_start(self, target: dict[str, int]) -> None:
         await self._api.send_message(
@@ -1281,7 +1464,9 @@ class VideoBot:
             rows.append([{"type": "callback", "text": "🗑 Сбросить интересы", "payload": "clearinterests"}])
         else:
             lines.extend(["", "Пока пусто — лайкайте и сохраняйте видео, я запомню."])
-        rows.append([{"type": "callback", "text": "👁 Показать скрытые", "payload": "clearhidden"}])
+        hidden_count = len(self._store.hidden(user_id, limit=30))
+        hidden_label = f"👁 Скрытые ({hidden_count})" if hidden_count else "👁 Скрытые"
+        rows.append([{"type": "callback", "text": hidden_label, "payload": "hiddenlist"}])
         rows.append([
             {"type": "callback", "text": "← Назад", "payload": "goto|settings"},
             {"type": "callback", "text": "🏠 Меню", "payload": "home"},
@@ -1289,6 +1474,126 @@ class VideoBot:
         await self._render(
             target, edit_message_id, fit_lines(lines, TEXT_LIMIT), keyboard=rows,
         )
+
+    async def _send_hidden(
+        self, target: dict[str, int], *, edit_message_id: str | None = None,
+    ) -> None:
+        """Список скрытых роликов и каналов с кнопкой «Вернуть»."""
+        user_id = self._user_id(target)
+        hidden = self._store.hidden(user_id, limit=30)
+        lines = [
+            "🙈 <b>Скрытые</b>",
+            "",
+            "Эти ролики и каналы реже показываются в ленте. "
+            "Нажмите «↩ Вернуть», чтобы вернуть их обратно.",
+        ]
+        rows: list[list[dict[str, Any]]] = []
+        if hidden:
+            lines.append("")
+            for kind, value in hidden:
+                if kind == "video":
+                    shown = self._titles.get(value) or f"Ролик {value}"
+                    icon = "🎬"
+                else:
+                    shown = value
+                    icon = "📺"
+                lines.append(f"{icon} {html.escape(shown)}")
+                rows.append([{
+                    "type": "callback",
+                    "text": f"↩ Вернуть: {_short_button(shown, 28)}",
+                    "payload": f"unhide|{kind}|{value}",
+                }])
+            rows.append([{
+                "type": "callback", "text": "🗑 Сбросить все скрытые",
+                "payload": "clearhidden",
+            }])
+        else:
+            lines.extend(["", "Пока ничего не скрыто."])
+        rows.append([
+            {"type": "callback", "text": "← Мои интересы", "payload": "interests"},
+            {"type": "callback", "text": "🏠 Меню", "payload": "home"},
+        ])
+        await self._safe_render(
+            target, edit_message_id, fit_lines(lines, TEXT_LIMIT), keyboard=rows,
+        )
+
+    async def _send_notint_choice(self, target: dict[str, int], session: Session) -> None:
+        """«Не интересно»: сначала спросить, что скрыть — ролик или канал."""
+        title = _short_button(session.info.title, 40)
+        channel = _short_button(session.info.uploader or "канал", 28)
+        rows: list[list[dict[str, Any]]] = [
+            [{
+                "type": "callback",
+                "text": "🎬 Скрыть только этот ролик",
+                "payload": f"notintv|{session.sid}",
+            }],
+        ]
+        if session.info.uploader:
+            rows.append([{
+                "type": "callback",
+                "text": f"📺 Скрыть канал «{channel}»",
+                "payload": f"notintc|{session.sid}",
+            }])
+        rows.append([
+            {"type": "callback", "text": "← Карточка", "payload": f"menu|{session.sid}"},
+            {"type": "callback", "text": "🏠 Меню", "payload": "home"},
+        ])
+        await self._api.send_message(
+            **target,
+            text=(
+                "🚫 <b>Не интересно</b>\n\n"
+                f"Что скрыть?\n\n<b>{html.escape(title)}</b>"
+            ),
+            keyboard=rows,
+        )
+
+    async def _edit_sub_callback(
+        self,
+        callback_id: str,
+        message: Mapping[str, Any],
+        channel_id: str,
+        subscribed: bool,
+        note: str,
+    ) -> None:
+        """Одно уведомление + сразу меняет кнопку подписки в том же сообщении."""
+        body = (message.get("body") or {}) if isinstance(message, Mapping) else {}
+        text = str(body.get("text") or "")
+        format_name = str(body.get("format") or "html")
+        other: list[dict[str, Any]] = []
+        keyboard: list[list[dict[str, Any]]] | None = None
+        for att in body.get("attachments") or []:
+            if not isinstance(att, Mapping):
+                continue
+            if att.get("type") == "inline_keyboard":
+                payload = att.get("payload") or {}
+                rows = payload.get("buttons") if isinstance(payload, Mapping) else None
+                if isinstance(rows, list):
+                    new_rows: list[list[dict[str, Any]]] = []
+                    for row in rows:
+                        new_row = []
+                        for button in row if isinstance(row, list) else []:
+                            if not isinstance(button, Mapping):
+                                continue
+                            item = dict(button)
+                            if str(item.get("payload") or "").startswith(f"sub|{channel_id}"):
+                                item["text"] = "✅ Вы подписаны" if subscribed else "➕ Подписаться"
+                            new_row.append(item)
+                        if new_row:
+                            new_rows.append(new_row)
+                    keyboard = new_rows
+            else:
+                other.append(dict(att))
+        if callback_id and keyboard is not None and text:
+            try:
+                await self._api.answer_callback(
+                    callback_id,
+                    text=text, attachments=other, keyboard=keyboard,
+                    notification=note, fmt=format_name,
+                )
+                return
+            except MaxApiError as exc:
+                log.info("Не удалось обновить кнопку подписки (%s)", exc)
+        await self._notify_callback(callback_id, note)
 
     async def _send_more(self, target: dict[str, int], session: Session) -> None:
         links: list[dict[str, Any]] = []
@@ -1352,15 +1657,18 @@ class VideoBot:
 
     # --- тренды, shorts, библиотека, комментарии, канал -----------------------
 
-    async def _send_trending(self, target: dict[str, int], category: str, *, page: int) -> None:
+    async def _send_trending(
+        self, target: dict[str, int], category: str, *, page: int,
+        edit_message_id: str | None = None,
+    ) -> None:
         """Тренды/категория: чипы категорий + карточная лента с пагинацией."""
         self._remember(self._user_id(target), "category", category=category)
         title = CATEGORY_TITLES.get(category) or CATEGORY_TITLES["all"]
         items = await self._catalog.trending(category, limit=FEED_PAGE_SIZE, page=page)
         if not items:
-            await self._api.send_message(
-                **target,
-                text=f"😔 {title}: не удалось получить ленту. Попробуйте позже.",
+            await self._safe_render(
+                target, edit_message_id,
+                f"😔 {title}: не удалось получить ленту. Попробуйте позже.",
                 keyboard=[[
                     {"type": "callback", "text": "← Назад", "payload": "goto|find"},
                     {"type": "callback", "text": "🏠 Меню", "payload": "home"},
@@ -1372,6 +1680,7 @@ class VideoBot:
             target, items, title=f"<b>{header}</b>",
             footer=self._trend_footer(category, page, bool(items)),
             chips=CATEGORY_ORDER, active_chip=category, back="find",
+            edit_message_id=edit_message_id,
         )
 
     def _trend_footer(self, category: str, page: int, has_items: bool) -> list[list[dict[str, Any]]]:
@@ -1382,12 +1691,14 @@ class VideoBot:
             {"type": "callback", "text": "🏠 Меню", "payload": "home"},
         ]]
 
-    async def _send_shorts(self, target: dict[str, int]) -> None:
+    async def _send_shorts(
+        self, target: dict[str, int], *, edit_message_id: str | None = None,
+    ) -> None:
         items = await self._catalog.shorts("", limit=FEED_PAGE_SIZE)
         if not items:
-            await self._api.send_message(
-                **target,
-                text="⚡ Shorts сейчас не отвечают — попробуйте позже.",
+            await self._safe_render(
+                target, edit_message_id,
+                "⚡ Shorts сейчас не отвечают — попробуйте позже.",
                 keyboard=[[
                     {"type": "callback", "text": "← Назад", "payload": "goto|find"},
                     {"type": "callback", "text": "🏠 Меню", "payload": "home"},
@@ -1400,6 +1711,7 @@ class VideoBot:
                 {"type": "callback", "text": "← Назад", "payload": "goto|find"},
                 {"type": "callback", "text": "🏠 Меню", "payload": "home"},
             ]],
+            edit_message_id=edit_message_id,
         )
 
     async def _send_library(self, target: dict[str, int]) -> None:
@@ -1420,12 +1732,15 @@ class VideoBot:
             ],
         )
 
-    async def _send_subscriptions(self, target: dict[str, int], user_id: int) -> None:
+    async def _send_subscriptions(
+        self, target: dict[str, int], user_id: int, *,
+        edit_message_id: str | None = None,
+    ) -> None:
         subs = self._store.subscriptions(user_id)
         if not subs:
-            await self._api.send_message(
-                **target,
-                text="📺 <b>Подписки</b>\n\nПока пусто — откройте канал на карточке видео и нажмите «Подписаться».",
+            await self._safe_render(
+                target, edit_message_id,
+                "📺 <b>Подписки</b>\n\nПока пусто — откройте канал на карточке видео и нажмите «Подписаться».",
                 keyboard=[[
                     {"type": "callback", "text": "← Назад", "payload": "goto|library"},
                     {"type": "callback", "text": "🏠 Меню", "payload": "home"},
@@ -1444,17 +1759,20 @@ class VideoBot:
             {"type": "callback", "text": "← Назад", "payload": "goto|library"},
             {"type": "callback", "text": "🏠 Меню", "payload": "home"},
         ])
-        await self._api.send_message(
-            **target, text=fit_lines(lines, TEXT_LIMIT), keyboard=rows,
+        await self._safe_render(
+            target, edit_message_id, fit_lines(lines, TEXT_LIMIT), keyboard=rows,
         )
 
-    async def _send_channel_id(self, target: dict[str, int], channel_id: str, title: str = "") -> None:
+    async def _send_channel_id(
+        self, target: dict[str, int], channel_id: str, title: str = "",
+        *, edit_message_id: str | None = None,
+    ) -> None:
         user_id = self._user_id(target)
         items = await self._catalog.channel(channel_id, limit=FEED_PAGE_SIZE)
         if not items:
-            await self._api.send_message(
-                **target,
-                text=f"📺 Не удалось открыть канал {html.escape(title or channel_id)}.",
+            await self._safe_render(
+                target, edit_message_id,
+                f"📺 Не удалось открыть канал {html.escape(title or channel_id)}.",
                 keyboard=[[
                     {"type": "callback", "text": "← Назад", "payload": "goto|lib|subs"},
                     {"type": "callback", "text": "🏠 Меню", "payload": "home"},
@@ -1476,7 +1794,7 @@ class VideoBot:
         ]
         await self._send_feed(
             target, items, title=f"<b>📺 {html.escape(shown)}</b>",
-            footer=footer, back="lib|subs",
+            footer=footer, back="lib|subs", edit_message_id=edit_message_id,
         )
 
     async def _send_library_list(self, target: dict[str, int], user_id: int, kind: str) -> None:
@@ -1544,15 +1862,18 @@ class VideoBot:
             keyboard=[[{"type": "callback", "text": "⬅ Карточка", "payload": f"menu|{session.sid}"}]],
         )
 
-    async def _send_channel(self, target: dict[str, int], session: Session) -> None:
+    async def _send_channel(
+        self, target: dict[str, int], session: Session, *,
+        edit_message_id: str | None = None,
+    ) -> None:
         """Свежие видео канала карточки + кнопка подписки."""
         info = session.info
         channel_id = info.channel_id or ("@" + re.sub(r"\s+", "", info.uploader) if info.uploader else "")
         items = await self._catalog.channel(channel_id, limit=FEED_PAGE_SIZE) if channel_id else []
         if not items:
-            await self._api.send_message(
-                **target,
-                text=f"📺 Не удалось открыть канал {html.escape(info.uploader or '')}.",
+            await self._safe_render(
+                target, edit_message_id,
+                f"📺 Не удалось открыть канал {html.escape(info.uploader or '')}.",
                 keyboard=[[
                     {"type": "callback", "text": "← Карточка", "payload": f"menu|{session.sid}"},
                     {"type": "callback", "text": "🏠 Меню", "payload": "home"},
@@ -1575,6 +1896,7 @@ class VideoBot:
                     {"type": "callback", "text": "🏠 Меню", "payload": "home"},
                 ],
             ],
+            edit_message_id=edit_message_id,
         )
 
     # --- персональная лента -------------------------------------------------
@@ -1589,7 +1911,9 @@ class VideoBot:
         self._personal_cache[user_id] = (time.monotonic() + PERSONAL_TTL, items, reasons)
         return items, reasons
 
-    async def _send_personal(self, target: dict[str, int]) -> None:
+    async def _send_personal(
+        self, target: dict[str, int], *, edit_message_id: str | None = None,
+    ) -> None:
         user_id = self._user_id(target)
         try:
             items, reasons = await self._personal_items(user_id)
@@ -1597,9 +1921,9 @@ class VideoBot:
             log.exception("Не удалось собрать персональную ленту")
             items, reasons = [], []
         if not items:
-            await self._api.send_message(
-                **target,
-                text="😔 Не удалось собрать ленту. Попробуйте позже или откройте тренды.",
+            await self._safe_render(
+                target, edit_message_id,
+                "😔 Не удалось собрать ленту. Попробуйте позже или откройте тренды.",
                 keyboard=[[
                     {"type": "callback", "text": "← Назад", "payload": "goto|home"},
                     {"type": "callback", "text": "🔥 Тренды", "payload": "trend|all"},
@@ -1625,6 +1949,7 @@ class VideoBot:
                 {"type": "callback", "text": "🔄 Обновить", "payload": "refreshforyou"},
                 {"type": "callback", "text": "🏠 Меню", "payload": "home"},
             ]],
+            edit_message_id=edit_message_id,
         )
 
     # --- лента рекомендаций и поиск ----------------------------------------
@@ -1642,17 +1967,22 @@ class VideoBot:
         active_chip: str = "",
         back: str = "home",
         reasons: list[str] | None = None,
+        edit_message_id: str | None = None,
     ) -> None:
         """Лента: обложка первого ролика + список + кнопки с названиями роликов.
 
         Вместо безликих «1», «2», «3» у каждой кнопки есть название и
         длительность, а снизу — единые «← Назад · Ещё → · 🏠 Меню».
+        Если передан edit_message_id, лента заменяет сообщение «Загружаю…».
         """
         if not items:
-            await self._api.send_message(**target, text=title, keyboard=[[
-                {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
-                {"type": "callback", "text": "🏠 Меню", "payload": "home"},
-            ]])
+            await self._safe_render(
+                target, edit_message_id, title,
+                keyboard=[[
+                    {"type": "callback", "text": "🔍 Поиск", "payload": "search"},
+                    {"type": "callback", "text": "🏠 Меню", "payload": "home"},
+                ]],
+            )
             return
         feed_id = uuid.uuid4().hex[:10]
         context = FeedContext(
@@ -1662,15 +1992,16 @@ class VideoBot:
         self._feeds[feed_id] = context
         while len(self._feeds) > 100:
             self._feeds.pop(next(iter(self._feeds)), None)
-        await self._render_feed(target, context, feed_id)
+        await self._render_feed(target, context, feed_id, edit_message_id=edit_message_id)
 
     async def _render_feed(
         self, target: dict[str, int], context: FeedContext, feed_id: str,
+        *, edit_message_id: str | None = None,
     ) -> None:
         items = context.items
         if not items:
-            await self._api.send_message(
-                **target, text=context.title,
+            await self._safe_render(
+                target, edit_message_id, context.title,
                 keyboard=[[{"type": "callback", "text": "🏠 Меню", "payload": "home"}]],
             )
             return
@@ -1732,24 +2063,27 @@ class VideoBot:
                 {"type": "callback", "text": "← Назад", "payload": f"goto|{context.back}"},
                 {"type": "callback", "text": "🏠 Меню", "payload": "home"},
             ])
-        if first.thumbnail:
+        if first.thumbnail and not edit_message_id:
             with contextlib.suppress(MaxApiError):
                 await self._api.send_message(
                     **target,
                     text=fit_lines([context.title], COVER_CAPTION_LIMIT),
                     attachments=[{"type": "image", "payload": {"url": first.thumbnail}}],
                 )
-        await self._api.send_message(
-            **target,
-            text=fit_lines(lines),
-            keyboard=rows,
+        await self._safe_render(
+            target, edit_message_id, fit_lines(lines), keyboard=rows,
         )
 
-    async def _send_recommendations(self, target: dict[str, int], session: Session) -> None:
+    async def _send_recommendations(
+        self, target: dict[str, int], session: Session, *,
+        edit_message_id: str | None = None,
+    ) -> None:
         """«Похожие»: лента рекомендаций YouTube для текущего ролика."""
         video_id = session.info.video_id or youtube_video_id(session.info.webpage_url or session.url)
         if not video_id:
-            await self._api.send_message(**target, text="Для этого источника рекомендаций нет.")
+            await self._safe_render(
+                target, edit_message_id, "Для этого источника рекомендаций нет.",
+            )
             return
         try:
             items = await self._ytdlp.recommendations(video_id, limit=FEED_PAGE_SIZE)
@@ -1765,6 +2099,7 @@ class VideoBot:
                 {"type": "callback", "text": "← Карточка", "payload": f"menu|{session.sid}"},
                 {"type": "callback", "text": "🏠 Меню", "payload": "home"},
             ]],
+            edit_message_id=edit_message_id,
         )
 
     async def _search(self, target: dict[str, int], query: str) -> None:
@@ -1774,26 +2109,47 @@ class VideoBot:
             await self._send_search_prompt(target)
             return
         user_id = self._user_id(target)
-        if user_id:
-            self._remember(user_id, "search", query=query)
-        try:
-            items = await self._ytdlp.search(query, limit=FEED_PAGE_SIZE)
-        except DownloadError as exc:
-            log.info("Поиск не удался: %s", exc.details or exc)
-            await self._api.send_message(**target, text=f"😔 Поиск не удался: {html.escape(exc.user_message)}")
+        pending_key = (user_id, query.lower())
+        if pending_key in self._pending_searches:
+            with contextlib.suppress(MaxApiError):
+                await self._api.send_message(
+                    **target,
+                    text=f"⏳ Уже ищу «{html.escape(query)}», подождите…",
+                )
             return
-        title = (
-            f"🔍 Результаты: <b>{html.escape(query)}</b>"
-            if items
-            else f"😔 По запросу «{html.escape(query)}» ничего не нашлось."
-        )
-        await self._send_feed(
-            target, items, title=title, query=query, back="find",
-            footer=[[
-                {"type": "callback", "text": "← Назад", "payload": "goto|find"},
-                {"type": "callback", "text": "🏠 Меню", "payload": "home"},
-            ]],
-        )
+        self._pending_searches.add(pending_key)
+        progress_id = await self._loading(target, f"⏳ Ищу «{html.escape(query)}»…")
+        try:
+            if user_id:
+                self._remember(user_id, "search", query=query)
+            try:
+                items = await self._ytdlp.search(query, limit=FEED_PAGE_SIZE)
+            except DownloadError as exc:
+                log.info("Поиск не удался: %s", exc.details or exc)
+                await self._safe_render(
+                    target, progress_id,
+                    f"😔 Поиск не удался: {html.escape(exc.user_message)}",
+                    keyboard=[[
+                        {"type": "callback", "text": "← Назад", "payload": "goto|find"},
+                        {"type": "callback", "text": "🏠 Меню", "payload": "home"},
+                    ]],
+                )
+                return
+            title = (
+                f"🔍 Результаты: <b>{html.escape(query)}</b>"
+                if items
+                else f"😔 По запросу «{html.escape(query)}» ничего не нашлось."
+            )
+            await self._send_feed(
+                target, items, title=title, query=query, back="find",
+                footer=[[
+                    {"type": "callback", "text": "← Назад", "payload": "goto|find"},
+                    {"type": "callback", "text": "🏠 Меню", "payload": "home"},
+                ]],
+                edit_message_id=progress_id,
+            )
+        finally:
+            self._pending_searches.discard(pending_key)
 
     def _new_session(self, link: str, info: MediaInfo) -> Session:
         now = time.time()

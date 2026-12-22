@@ -437,10 +437,13 @@ class ErrorTests(unittest.TestCase):
         error = self.ytdlp._error("ERROR: [youtube] x: Video unavailable")
         self.assertIn("недоступно", error.user_message)
 
-    def test_bot_check_keeps_hint_about_cookies(self) -> None:
+    def test_bot_check_has_no_technical_jargon_for_user(self) -> None:
         error = self.ytdlp._error("ERROR: Sign in to confirm you're not a bot")
-        self.assertIn("cookies", error.user_message)
-        self.assertIn("COOKIES_BASE64", error.user_message)
+        self.assertIn("Попробуйте позже", error.user_message)
+        for jargon in ("cookies", "COOKIES_BASE64", "прокси", "YTDLP_PROXY", "README"):
+            self.assertNotIn(jargon, error.user_message)
+        # Технические детали остаются в логах/деталях ошибки.
+        self.assertIn("Sign in to confirm", error.details)
 
 
 class CardTests(unittest.TestCase):
@@ -514,6 +517,20 @@ class CardTests(unittest.TestCase):
         self.assertTrue(info.will_be_too_large(240))
         short = MediaInfo(url="u", title="X", duration=30, heights=[720])
         self.assertFalse(short.will_be_too_large(240))
+
+    def test_size_estimate_is_realistic_for_long_720p(self) -> None:
+        from ui import estimated_size_mb
+
+        info = MediaInfo(url="u", title="X", duration=1800, heights=[720])
+        # 30 минут 720p — около 540 МБ, а не 225 МБ, как при старой оценке.
+        self.assertGreater(info.estimated_bytes(), 500 * 1024 * 1024)
+        self.assertTrue(info.will_be_too_large(240))
+        self.assertGreaterEqual(estimated_size_mb(info, 720), 500)
+
+    def test_fast_attempts_are_capped(self) -> None:
+        ytdlp = YtDlp("yt-dlp", ffmpeg="")
+        attempts = ytdlp._fast_attempts()
+        self.assertLessEqual(len([item for item in attempts if not item[0]]), 2)
 
     def test_watch_url_normalises_youtube_forms(self) -> None:
         cases = {
@@ -803,6 +820,25 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         final = next(msg for msg in api.sent if msg.get("attachments"))
         self.assertEqual(final["attachments"][0]["type"], "file")
 
+    async def test_watch_job_creates_one_progress_and_marks_done(self) -> None:
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeYtDlp(), Settings(token="t", work_dir=Path(tmp)))
+            session = Session(
+                sid="s4", url="https://youtu.be/x",
+                info=MediaInfo(url="https://youtu.be/x", title="Ролик"),
+                created=0.0,
+            )
+            await bot._run_job({"chat_id": 1}, None, session, height=720, audio=False)
+
+        # Для «Смотреть» создаётся одна плашка «Скачиваю…»; её же id потом
+        # правится на «✅ Готово», старых плашек в чате не остаётся.
+        progress = [msg for msg in api.sent if "Скачиваю" in msg.get("text", "")]
+        self.assertEqual(len(progress), 1)
+        done = [kwargs for mid, kwargs in api.edited if kwargs.get("text") == "✅ Готово"]
+        self.assertTrue(done)
+        self.assertEqual(done[0], {"text": "✅ Готово"})
+
 
 class FakeProbe:
     def __init__(self, result) -> None:
@@ -874,8 +910,11 @@ class CardFlowTests(unittest.IsolatedAsyncioTestCase):
             bot = VideoBot(api, FakeProbe(error), Settings(token="t", work_dir=Path(tmp)))
             await bot._show_card({"chat_id": 1}, "https://youtu.be/x")
 
+        # Сначала сразу показываем «Загружаю…», потом правим его в ошибку.
         self.assertEqual(len(api.sent), 1)
-        message = api.sent[0]
+        self.assertIn("Загружаю", api.sent[0]["text"])
+        self.assertEqual(len(api.edited), 1)
+        message = api.edited[-1][1]
         self.assertIn("приватное", message["text"])
         # Если yt-dlp не видит видео, оставляем навигацию и поиск, но не кнопку просмотра.
         buttons = [b for row in message["keyboard"] for b in row]
@@ -890,8 +929,9 @@ class CardFlowTests(unittest.IsolatedAsyncioTestCase):
             bot = VideoBot(api, FakeProbe(error), Settings(token="t", work_dir=Path(tmp)))
             await bot._show_card({"user_id": 5}, "https://www.youtube.com/watch?v=x")
 
-        self.assertIn("гео-ограничение", api.sent[0]["text"])
-        buttons = [b for row in api.sent[0]["keyboard"] for b in row]
+        final = api.edited[-1][1]
+        self.assertIn("гео-ограничение", final["text"])
+        buttons = [b for row in final["keyboard"] for b in row]
         self.assertNotIn("▶️ Смотреть", [b["text"] for b in buttons])
         self.assertIn("search", [b.get("payload") for b in buttons])
 
@@ -903,9 +943,15 @@ class CardFlowTests(unittest.IsolatedAsyncioTestCase):
             await bot._show_card({"chat_id": 1}, "https://youtu.be/x")
 
         self.assertEqual(len(bot._sessions), 1)
+        # Сначала плашка «Загружаю…», затем она же превращается в карточку.
         self.assertEqual(len(api.sent), 1)
-        self.assertIn("Ролик", api.sent[0]["text"])
-        self.assertTrue(api.sent[0]["keyboard"])
+        self.assertIn("Загружаю", api.sent[0]["text"])
+        final = api.edited[-1][1]
+        self.assertIn("Ролик", final["text"])
+        self.assertTrue(final["keyboard"])
+        self.assertTrue(any(
+            item.get("type") == "image" for item in final.get("attachments") or []
+        ))
 
 
 class FakeCatalog:
@@ -1053,7 +1099,7 @@ class UiFlowTests(unittest.IsolatedAsyncioTestCase):
             # Второй показ берётся из кэша и не дёргает yt-dlp повторно.
             self.assertEqual(len(catalog.calls), calls)
 
-    async def test_not_interested_hides_video_and_channel(self) -> None:
+    async def test_not_interested_asks_and_hides_separately(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             api = FakeApi()
             bot = _make_bot(tmp, api)
@@ -1063,9 +1109,26 @@ class UiFlowTests(unittest.IsolatedAsyncioTestCase):
                 "callback": {"payload": "notint|s1", "callback_id": "cb"},
                 "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
             })
+            # Сначала спрашиваем, что скрыть, и ничего не скрываем заранее.
+            choice = api.sent[-1]
+            payloads = [b.get("payload", "") for row in choice["keyboard"] for b in row]
+            self.assertIn("notintv|s1", payloads)
+            self.assertIn("notintc|s1", payloads)
+            self.assertFalse(bot._store.is_hidden(5, "video", "v1"))
+            self.assertFalse(bot._store.is_hidden(5, "channel", "Канал"))
+
+            await bot._on_callback({
+                "callback": {"payload": "notintv|s1", "callback_id": "cb2"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
             self.assertTrue(bot._store.is_hidden(5, "video", "v1"))
+            self.assertFalse(bot._store.is_hidden(5, "channel", "Канал"))
+
+            await bot._on_callback({
+                "callback": {"payload": "notintc|s1", "callback_id": "cb3"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
             self.assertTrue(bot._store.is_hidden(5, "channel", "Канал"))
-            self.assertIn("Скрыто", api.sent[-1]["text"])
 
     async def test_interests_screen_lists_and_removes(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -1093,6 +1156,139 @@ class UiFlowTests(unittest.IsolatedAsyncioTestCase):
             for expected in ("cm|s1", "chan|s1", "cut|s1", "rel|s1", "notint|s1", "menu|s1", "home"):
                 self.assertIn(expected, payloads)
             self.assertTrue(any(b.get("type") == "link" for row in keyboard for b in row))
+
+    async def test_like_updates_card_and_answers_once(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            session = self._session()
+            bot._sessions[session.sid] = session
+            await bot._on_callback({
+                "callback": {"payload": "like|s1", "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertTrue(bot._store.in_liked(5, "v1"))
+            notifications = [item for item in api.answered if item.get("notification")]
+            self.assertEqual(len(notifications), 1)
+            self.assertNotEqual(notifications[0]["notification"], "Принято")
+            self.assertEqual(api.edited[-1][0], "m1")
+            texts = [
+                b.get("text", "")
+                for row in api.edited[-1][1]["keyboard"] for b in row
+            ]
+            self.assertIn("💔 Убрать из избранного", texts)
+
+            # Повторное нажатие снимает лайк и возвращает прежнюю кнопку.
+            await bot._on_callback({
+                "callback": {"payload": "like|s1", "callback_id": "cb2"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertFalse(bot._store.in_liked(5, "v1"))
+            texts = [
+                b.get("text", "")
+                for row in api.edited[-1][1]["keyboard"] for b in row
+            ]
+            self.assertIn("❤ В избранное", texts)
+
+    async def test_subscribe_updates_button_and_enables_notifications(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            body = {
+                "mid": "m1",
+                "text": "📺 Канал",
+                "attachments": [{
+                    "type": "inline_keyboard",
+                    "payload": {"buttons": [[{
+                        "type": "callback", "text": "➕ Подписаться",
+                        "payload": "sub|UC1|Канал",
+                    }]]},
+                }],
+            }
+            await bot._on_callback({
+                "callback": {"payload": "sub|UC1|Канал", "callback_id": "cb"},
+                "message": {"body": body, "recipient": {"user_id": 5}},
+            })
+            self.assertTrue(bot._store.is_subscribed(5, "UC1"))
+            notifications = [item for item in api.answered if item.get("notification")]
+            self.assertEqual(len(notifications), 1)
+            self.assertEqual(
+                notifications[0]["keyboard"][0][0]["text"], "✅ Вы подписаны",
+            )
+            # Новый подписчик без записи в settings всё равно получает рассылку.
+            self.assertIn((5, "UC1"), [
+                (row[0], row[1]) for row in bot._store.channels_to_check()
+            ])
+
+    async def test_hidden_screen_lists_and_restores(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            bot._store.hide(5, "video", "v1")
+            bot._store.hide(5, "channel", "Канал")
+            await bot._send_interests({"user_id": 5})
+            payloads = [b.get("payload", "") for row in api.sent[-1]["keyboard"] for b in row]
+            self.assertIn("hiddenlist", payloads)
+            self.assertNotIn("clearhidden", payloads)
+
+            await bot._on_callback({
+                "callback": {"payload": "hiddenlist", "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            screen = api.edited[-1][1]
+            self.assertIn("Скрытые", screen["text"])
+            payloads = [b.get("payload", "") for row in screen["keyboard"] for b in row]
+            self.assertIn("unhide|video|v1", payloads)
+            self.assertIn("unhide|channel|Канал", payloads)
+
+            await bot._on_callback({
+                "callback": {"payload": "unhide|video|v1", "callback_id": "cb2"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertFalse(bot._store.is_hidden(5, "video", "v1"))
+            self.assertTrue(bot._store.is_hidden(5, "channel", "Канал"))
+
+    async def test_search_shows_loading_and_replaces_it(self) -> None:
+        class SearchYtDlp(FakeYtDlp):
+            async def search(self, query, limit=6, page=1):
+                return [MediaInfo(
+                    url="https://youtu.be/a", title="Котики", uploader="Канал",
+                    duration=60, video_id="a",
+                )]
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api, ytdlp=SearchYtDlp())
+            await bot._search({"user_id": 5}, "котики")
+            self.assertEqual(len(api.sent), 1)
+            self.assertIn("Ищу", api.sent[0]["text"])
+            result = api.edited[-1][1]
+            self.assertIn("Результаты", result["text"])
+            self.assertIn("Котики", result["text"])
+
+    async def test_duplicate_search_and_watch_are_blocked(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            bot._pending_searches.add((5, "котики"))
+            await bot._search({"user_id": 5}, "Котики")
+            self.assertIn("Уже ищу", api.sent[-1]["text"])
+
+            session = self._session()
+            bot._sessions[session.sid] = session
+            spawned: list[object] = []
+            bot._spawn = lambda coro: (spawned.append(coro), coro.close())  # type: ignore[method-assign]
+            await bot._on_callback({
+                "callback": {"payload": "watch|s1", "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertEqual(len(spawned), 1)
+            await bot._on_callback({
+                "callback": {"payload": "watch|s1", "callback_id": "cb2"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertEqual(len(spawned), 1)
+            self.assertIn("Уже скачиваю", api.answered[-1].get("notification", ""))
 
 
 class StoreTests(unittest.TestCase):
@@ -1135,6 +1331,11 @@ class StoreTests(unittest.TestCase):
 
     def test_subs_and_channel_check(self) -> None:
         self.store.subscribe(1, "@channel", "Канал")
+        # Без записи в settings уведомления считаются включёнными.
+        self.assertEqual(
+            [(row[0], row[1]) for row in self.store.channels_to_check()],
+            [(1, "@channel")],
+        )
         self.store.set_notify(1, True)
         self.store.subscribe(2, "@channel2", "Другой")
         self.store.set_notify(2, False)
@@ -1164,9 +1365,13 @@ class StoreTests(unittest.TestCase):
         self.store.add_event(5, "search", query="котики")
         self.assertEqual(self.store.recent_searches(5), ["котики"])
         self.store.hide(5, "video", "v1")
+        self.store.hide(5, "channel", "Канал")
         self.assertTrue(self.store.is_hidden(5, "video", "v1"))
-        self.store.clear_hidden(5)
+        self.assertEqual(len(self.store.hidden(5)), 2)
+        self.store.unhide(5, "video", "v1")
         self.assertFalse(self.store.is_hidden(5, "video", "v1"))
+        self.store.clear_hidden(5)
+        self.assertEqual(self.store.hidden(5), [])
 
 
 class CatalogTests(unittest.IsolatedAsyncioTestCase):

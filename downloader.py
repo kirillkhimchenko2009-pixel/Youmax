@@ -7,6 +7,7 @@ Python-пакета yt-dlp и подхватывает обновления CLI.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -148,6 +149,21 @@ class TooLarge(DownloadError):
         super().__init__(f"{kind} {human_size(size)} больше лимита {human_size(limit)}")
 
 
+def bitrate_for_height(height: int) -> float:
+    """Опытная битрейтность (Мбит/с) для оценки размера и выбора качества."""
+    if height >= 2160:
+        return 12.0
+    if height >= 1440:
+        return 7.0
+    if height >= 1080:
+        return 4.0
+    if height >= 720:
+        return 2.5
+    if height >= 480:
+        return 1.2
+    return 0.5
+
+
 @dataclass
 class MediaInfo:
     url: str
@@ -180,12 +196,16 @@ class MediaInfo:
         return self.source in _SOURCE_RE
 
     def estimated_bytes(self) -> int:
-        """Грубая оценка размера: опытная битрейтность по качеству и длительности."""
+        """Грубая оценка размера: опытная битрейтность по качеству и длительности.
+
+        Для 720p берём 2.5 Мбит/с: прежняя оценка в 1 Мбит/с занижала
+        реальный размер в 2–3 раза, и длинный ролик неожиданно приходил
+        файлом вместо видео в плеере.
+        """
         if not self.duration:
             return 0
         height = self.heights[0] if self.heights else 0
-        bitrate = 1.5 if height >= 1080 else 1.0 if height >= 720 else 0.6 if height >= 480 else 0.35
-        return int(self.duration * bitrate * 1024 * 1024 / 8)
+        return int(self.duration * bitrate_for_height(height) * 1024 * 1024 / 8)
 
     def will_be_too_large(self, limit_mb: int = MAX_VIDEO_MB) -> bool:
         return bool(self.duration) and self.estimated_bytes() > limit_mb * 1024 * 1024
@@ -456,6 +476,18 @@ class YtDlp:
             attempts.append((True, None))
         return attempts
 
+    def _fast_attempts(self) -> list[tuple[bool, str | None]]:
+        """Не больше двух быстрых анонимных вариантов + cookies.
+
+        Перебор всех запасных player-клиентов на слабом Render Free может
+        растянуть ожидание до минут, поэтому после двух попыток сразу идём
+        к cookies (если есть вход) или к следующему маршруту/резерву.
+        """
+        attempts = self._attempts()
+        anonymous = [item for item in attempts if not item[0]][:2]
+        auth = [item for item in attempts if item[0]]
+        return anonymous + auth
+
     @staticmethod
     def _mode_name(use_cookies: bool, player_client: str | None) -> str:
         if use_cookies:
@@ -522,23 +554,34 @@ class YtDlp:
                 args += ["--cookies-from-browser", self.cookies_from_browser]
         return args
 
-    async def _run(self, url: str, extra: list[str], *, no_playlist: bool = True) -> bytes:
+    async def _run(
+        self, url: str, extra: list[str], *, no_playlist: bool = True,
+        budget: float = 60.0,
+    ) -> bytes:
         """Запуск yt-dlp с перебором маршрутов до первого успешного.
 
         YouTube блокирует IP выборочно, поэтому «просит войти» — это повод
         попробовать другой адрес, а не окончательный отказ. Ошибку отдаём
         только когда не прошёл ни один маршрут, причём последнюю, самую
-        содержательную.
+        содержательную. Общий бюджет времени (budget, по умолчанию 60 с)
+        не даёт пользователю ждать две минуты на неудачной попытке.
         """
         await self._ensure_route_pref()
+        deadline = time.monotonic() + budget
         last: DownloadError | None = None
         for route in self._routes():
             blocked_here = False
-            for use_cookies, player_client in self._attempts():
+            if time.monotonic() >= deadline:
+                break
+            for use_cookies, player_client in self._fast_attempts():
+                remaining = deadline - time.monotonic()
+                if remaining <= 2:
+                    break
                 if blocked_here and not (use_cookies and player_client is None):
                     continue
                 cookie_copy = self._cookie_copy() if use_cookies else None
                 mode = self._mode_name(use_cookies, player_client)
+                process = None
                 try:
                     args = [
                         *self._base_args(
@@ -553,16 +596,26 @@ class YtDlp:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
+                    attempt_timeout = min(45.0, max(5.0, remaining))
                     try:
                         stdout, stderr = await asyncio.wait_for(
-                            process.communicate(), timeout=45,
+                            process.communicate(), timeout=attempt_timeout,
                         )
                     except asyncio.TimeoutError:
                         process.kill()
                         await process.communicate()
-                        last = SourceUnavailable("yt-dlp не ответил за 45 с")
-                        log.info("yt-dlp завис (%s, %s) — пробую дальше", route or "прямо", mode)
+                        last = SourceUnavailable("yt-dlp не ответил вовремя")
+                        log.info(
+                            "yt-dlp завис (%s, %s) — пробую дальше",
+                            route or "прямо", mode,
+                        )
                         break
+                    except asyncio.CancelledError:
+                        if process.returncode is None:
+                            process.kill()
+                            with contextlib.suppress(Exception):
+                                await process.wait()
+                        raise
                 finally:
                     self._drop_cookie_copy(cookie_copy)
                 if process.returncode == 0:
@@ -1394,7 +1447,7 @@ class YtDlp:
         last: DownloadError | None = None
         for route in self._routes():
             blocked_here = False
-            for use_cookies, player_client in self._attempts():
+            for use_cookies, player_client in self._fast_attempts():
                 # Если IP уже упёрся в «Sign in to confirm you're not a bot»,
                 # другие анонимные клиенты с того же адреса смысла не имеют —
                 # остаётся только попытка с авторизованными cookies.
@@ -1681,24 +1734,22 @@ class YtDlp:
             or "failed to resolve" in text
         ):
             return NetworkError(
-                "Не удалось подключиться к YouTube. Попробуйте позже — бот сам "
-                "перебирает прокси, и соединение может восстановиться.",
+                "YouTube временно недоступен. Попробуйте ещё раз через минуту "
+                "или откройте ролик по ссылке.",
                 output,
             )
         if "sign in to confirm" in text or "not a bot" in text or "cookies" in text and "confirm" in text:
             return BlockedError(
-                "YouTube просит войти в аккаунт (проверка «вы не робот» для серверного IP). "
-                "Бот уже попробовал анонимные клиенты и cookies; если ошибка повторяется, "
-                "обновите cookies (COOKIES_BASE64) или укажите прокси YTDLP_PROXY. "
-                "Подробно — в README.",
+                "YouTube временно не даёт скачать этот ролик. "
+                "Попробуйте позже или откройте его по ссылке.",
                 output,
             )
         if "requested format is not available" in text:
             return SourceUnavailable("Выбранное качество недоступно — попробуйте другое.", output)
         if "ffmpeg" in text and ("not installed" in text or "not found" in text or "no such file" in text):
             return FinalError(
-                "На сервере бота не найден ffmpeg — без него нельзя склеить видео со звуком. "
-                "Сообщите администратору: нужен пакет imageio-ffmpeg.",
+                "Не удалось обработать видео на сервере. Попробуйте другое качество "
+                "или откройте ролик по ссылке.",
                 output,
             )
         if "private video" in text or "is private" in text:
@@ -1715,7 +1766,7 @@ class YtDlp:
         if "age" in text and ("restricted" in text or "confirm your age" in text):
             return SourceUnavailable(
                 "Видео с возрастным ограничением — YouTube требует вход в аккаунт. "
-                "Нужны cookies (COOKIES_FILE) или откройте видео по ссылке.",
+                "Откройте его по ссылке в браузере или приложении YouTube.",
                 output,
             )
         if (
@@ -1732,7 +1783,7 @@ class YtDlp:
         if "live event will begin" in text or "premieres in" in text:
             return FinalError("Премьера или эфир ещё не начались — попробуйте позже.", output)
         if "login" in text or "sign in" in text:
-            return SourceUnavailable("Видео требует входа в аккаунт — без cookies доступно только по ссылке.", output)
+            return SourceUnavailable("Видео требует входа в аккаунт — откройте его по ссылке в браузере.", output)
         if "unsupported" in text and "url" in text:
             return FinalError("Для этой ссылки нет видео или это не поддерживаемый сайт.", output)
         if "is not a valid url" in text:

@@ -248,6 +248,21 @@ class Store:
         ).fetchone()
         return bool(row)
 
+    def hidden(self, user_id: int, limit: int = 30) -> list[tuple[str, str]]:
+        """Скрытые ролики и каналы: [(kind, value)] от новых к старым."""
+        rows = self._db.execute(
+            "SELECT kind, value FROM hidden WHERE user_id=? ORDER BY ts DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
+    def unhide(self, user_id: int, kind: str, value: str) -> None:
+        self._db.execute(
+            "DELETE FROM hidden WHERE user_id=? AND kind=? AND value=?",
+            (user_id, kind, value),
+        )
+        self._db.commit()
+
     def clear_hidden(self, user_id: int) -> None:
         self._db.execute("DELETE FROM hidden WHERE user_id=?", (user_id,))
         self._db.commit()
@@ -366,9 +381,12 @@ class Store:
 
     def channels_to_check(self) -> list[tuple[int, str, str, str]]:
         """Подписки всех пользователей с уведомлениями: (user_id, channel_id, title, last_video_id)."""
+        # Нет записи в settings — считаем, что уведомления включены (по
+        # умолчанию они включены, и подписка обещает присылать новое).
         rows = self._db.execute(
             "SELECT s.user_id, s.channel_id, s.channel_title, s.last_video_id "
-            "FROM subs s JOIN settings st ON st.user_id = s.user_id AND st.notify = 1"
+            "FROM subs s LEFT JOIN settings st ON st.user_id = s.user_id "
+            "WHERE COALESCE(st.notify, 1) = 1"
         ).fetchall()
         return [(int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in rows]
 

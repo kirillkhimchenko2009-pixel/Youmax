@@ -1932,6 +1932,90 @@ class UpgradeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("Ваша статистика" in text for text in texts))
             self.assertTrue(any("Смотреть позже" in text for text in texts))
 
+    async def test_progress_line_stats_and_plate(self) -> None:
+        from downloader import DownloadProgress, parse_progress_line
+        from ui import download_plate
+
+        stat = parse_progress_line(
+            "[download]  42.5% of ~ 123.45MiB at    2.50MiB/s ETA 00:25"
+        )
+        self.assertIsInstance(stat, DownloadProgress)
+        self.assertEqual(stat.percent, 42.5)
+        self.assertEqual(stat.total_bytes, int(123.45 * 1024 * 1024))
+        self.assertEqual(stat.speed_bps, 2.5 * 1024 * 1024)
+        self.assertEqual(stat.eta, 25)
+        done = parse_progress_line("[download] 100% of 3.45MiB in 00:02 at 1.50MiB/s")
+        self.assertEqual((done.percent, done.eta), (100.0, 0))
+        self.assertIsNone(parse_progress_line("[youtube] extracting info"))
+
+        plate = download_plate(
+            "720p", 42.0, total_bytes=50 * 1024 * 1024,
+            speed_bps=2 * 1024 * 1024, eta=65,
+        )
+        self.assertIn("50.0 МБ", plate)
+        self.assertIn("2.0 МБ/с", plate)
+        self.assertIn("осталось 1:05", plate)
+        self.assertIn(
+            "обрабатываю",
+            download_plate("720p", 100.0, stage="postprocess"),
+        )
+
+    def test_download_args_audio_and_video(self) -> None:
+        ytdlp = YtDlp("yt-dlp", ffmpeg="/usr/bin/ffmpeg")
+        video = ytdlp._download_args(
+            "https://youtu.be/x", Path("d"), route=None, height=720,
+            audio_only=False, section=None, use_cookies=False, player_client=None,
+        )
+        self.assertIn("--merge-output-format", video)
+        self.assertIn("--concurrent-fragments", video)
+        self.assertNotIn("--embed-thumbnail", video)
+        audio = ytdlp._download_args(
+            "https://www.youtube.com/watch?v=x", Path("d"), route=None,
+            height=None, audio_only=True, section=None, use_cookies=False,
+            player_client=None,
+        )
+        self.assertIn("--embed-metadata", audio)
+        self.assertIn("--embed-thumbnail", audio)
+        no_ffmpeg = YtDlp("yt-dlp", ffmpeg="")._download_args(
+            "https://www.youtube.com/watch?v=x", Path("d"), route=None,
+            height=None, audio_only=True, section=None, use_cookies=False,
+            player_client=None,
+        )
+        self.assertNotIn("--embed-thumbnail", no_ffmpeg)
+
+    async def test_live_stream_is_not_downloaded(self) -> None:
+        from downloader import DownloadError
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, FakeApi())
+            session = Session(
+                sid="live", url="https://youtu.be/live",
+                info=MediaInfo(url="https://youtu.be/live", title="Эфир", is_live=True),
+                created=0.0,
+            )
+            with self.assertRaises(DownloadError) as ctx:
+                await bot._fetch(
+                    session, Path(tmp), {"chat_id": 1}, None, "720p",
+                    height=720, audio=False,
+                )
+            self.assertIn("прямой эфир", ctx.exception.user_message)
+
+    async def test_missing_ytdlp_gives_clear_error(self) -> None:
+        from downloader import FinalError
+
+        ytdlp = YtDlp("yt-dlp", ffmpeg="")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch(
+                "downloader.asyncio.create_subprocess_exec",
+                side_effect=FileNotFoundError("yt-dlp"),
+            ):
+                with self.assertRaises(FinalError) as ctx:
+                    await ytdlp._download_via(
+                        "https://youtu.be/x", Path(tmp), None,
+                        height=720, max_bytes=1024, audio_only=False, progress=None,
+                    )
+            self.assertIn("yt-dlp", ctx.exception.user_message)
+
     async def test_failed_job_has_retry_button(self) -> None:
         class BrokenYtDlp(FakeYtDlp):
             async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):

@@ -71,8 +71,72 @@ def _parse_seconds(value: str) -> float:
             return 0.0
     return total
 
+
+@dataclass
+class DownloadProgress:
+    """Строка прогресса yt-dlp: процент, размер, скорость и остаток."""
+
+    percent: float
+    total_bytes: int = 0
+    speed_bps: float = 0.0
+    eta: int = 0
+    stage: str = ""
+
+
+ProgressCallback = Callable[[float | DownloadProgress], None]
+
+
+def _size_in_bytes(value: str, unit: str) -> int:
+    multiplier = _SIZE_UNITS.get(unit.upper().replace("I", ""), 0)
+    try:
+        return int(float(value) * multiplier)
+    except ValueError:
+        return 0
+
+
+def parse_progress_line(line: str) -> DownloadProgress | None:
+    """Разбирает строку yt-dlp вида «[download] 42% of 12.3MiB at 1.2MiB/s ETA 00:10»."""
+    match = _PROGRESS_PERCENT_RE.search(line or "")
+    if not match:
+        return None
+    try:
+        percent = float(match.group("percent").replace(",", "."))
+    except ValueError:
+        return None
+    total = 0
+    total_match = _PROGRESS_TOTAL_RE.search(line)
+    if total_match:
+        total = _size_in_bytes(total_match.group("value"), total_match.group("unit"))
+    speed = 0.0
+    speed_match = _PROGRESS_SPEED_RE.search(line)
+    if speed_match:
+        try:
+            speed = float(speed_match.group("value")) * _SIZE_UNITS.get(
+                speed_match.group("unit").upper().replace("I", ""), 0,
+            )
+        except ValueError:
+            speed = 0.0
+    eta = 0
+    eta_match = _PROGRESS_ETA_RE.search(line)
+    if eta_match:
+        eta = int(_parse_seconds(eta_match.group("eta")))
+    return DownloadProgress(percent=percent, total_bytes=total, speed_bps=speed, eta=eta)
+
 LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:[.,]\d+)?)%")
+_PROGRESS_PERCENT_RE = re.compile(r"\[download\]\s+(?P<percent>\d+(?:[.,]\d+)?)%")
+_PROGRESS_TOTAL_RE = re.compile(r"\bof\s+~?\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[KMGTP]?i?B)\b")
+_PROGRESS_SPEED_RE = re.compile(r"\bat\s+(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[KMGTP]?i?B)/s\b")
+_PROGRESS_ETA_RE = re.compile(r"\bETA\s+(?P<eta>\d+(?::\d+){1,2})\b")
+
+_SIZE_UNITS = {
+    "B": 1,
+    "KB": 1024, "KIB": 1024,
+    "MB": 1024 ** 2, "MIB": 1024 ** 2,
+    "GB": 1024 ** 3, "GIB": 1024 ** 3,
+    "TB": 1024 ** 4, "TIB": 1024 ** 4,
+}
+
 # Если процент не меняется дольше этого времени — считаем загрузку зависшей.
 STALL_TIMEOUT = 90.0
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".ogg", ".wav"}
@@ -520,7 +584,7 @@ class YtDlp:
             "--retries",
             str(retries if retries is not None else 2),
             "--fragment-retries",
-            "3",
+            "5",
             # На Render IP YouTube отвечает 429 на HTML-страницу watch,
             # после чего cookies считаются невалидными и включается
             # «Sign in to confirm you're not a bot». API-запросы (initial
@@ -591,11 +655,17 @@ class YtDlp:
                         ),
                         *extra,
                     ]
-                    process = await asyncio.create_subprocess_exec(
-                        *args,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
+                    try:
+                        process = await asyncio.create_subprocess_exec(
+                            *args,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                    except OSError as exc:
+                        raise FinalError(
+                            "На сервере не установлен yt-dlp — бот не может получить данные.",
+                            f"{type(exc).__name__}: {exc}",
+                        ) from exc
                     attempt_timeout = min(45.0, max(5.0, remaining))
                     try:
                         stdout, stderr = await asyncio.wait_for(
@@ -900,7 +970,7 @@ class YtDlp:
         *,
         max_bytes: int,
         audio_only: bool,
-        progress: Callable[[float], None] | None,
+        progress: ProgressCallback | None,
         section: tuple[str, str] | None,
     ) -> Path:
         total_expected = sum(int(f.get("clen") or 0) for f in formats.values())
@@ -1015,7 +1085,7 @@ class YtDlp:
         height: int | None,
         max_bytes: int,
         audio_only: bool,
-        progress: Callable[[float], None] | None,
+        progress: ProgressCallback | None,
         section: tuple[str, str] | None,
     ) -> Path:
         video_id = youtube_id(url)
@@ -1434,7 +1504,7 @@ class YtDlp:
         height: int | None = None,
         max_bytes: int,
         audio_only: bool = False,
-        progress: Callable[[float], None] | None = None,
+        progress: ProgressCallback | None = None,
         section: tuple[str, str] | None = None,
     ) -> Path:
         """Скачать файл в dest и вернуть путь. Бросает TooLarge при превышении max_bytes.
@@ -1549,6 +1619,56 @@ class YtDlp:
                 log.info("Резервный источник не помог: %s", str(exc)[:150])
         raise last or SourceUnavailable("Не удалось скачать видео.")
 
+    def _download_args(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        route: str | None,
+        height: int | None,
+        audio_only: bool,
+        section: tuple[str, str] | None,
+        use_cookies: bool,
+        player_client: str | None,
+        cookies: str | None = None,
+        format_override: str | None = None,
+        socket_timeout: int | None = None,
+        retries: int | None = None,
+    ) -> list[str]:
+        """Аргументы одного запуска yt-dlp на скачивание."""
+        args = [
+            *self._base_args(
+                proxy=route,
+                cookies=cookies,
+                use_cookies=use_cookies, player_client=player_client,
+                socket_timeout=socket_timeout, retries=retries,
+            ),
+            "--newline",
+            "--no-part",
+            "-f",
+            format_override or format_selector(height, audio_only),
+            "-o",
+            str(dest / "%(id)s.%(ext)s"),
+        ]
+        if section:
+            args += ["--download-sections", f"*{section[0]}-{section[1]}", "--force-keyframes-at-cuts"]
+        if audio_only:
+            # MP3 с названием, автором и обложкой — в плеере MAX выглядит как трек.
+            args += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
+            if self.ffmpeg and detect_source(url) == "youtube":
+                args += [
+                    "--embed-metadata", "--embed-thumbnail",
+                    "--convert-thumbnails", "jpg",
+                ]
+        else:
+            # Ускоряем большие загрузки: 2 параллельных потока по 10 МБ
+            # (на Render Free больше не стоит — 512 МБ RAM и 0.1 CPU).
+            if not section:
+                args += ["--http-chunk-size", "10M", "--concurrent-fragments", "2"]
+            args += ["--merge-output-format", "mp4"]
+        args.append(url)
+        return args
+
     async def _download_via(
         self,
         url: str,
@@ -1558,7 +1678,7 @@ class YtDlp:
         height: int | None,
         max_bytes: int,
         audio_only: bool,
-        progress: Callable[[float], None] | None,
+        progress: ProgressCallback | None,
         section: tuple[str, str] | None = None,
         use_cookies: bool = True,
         player_client: str | None = None,
@@ -1572,41 +1692,30 @@ class YtDlp:
         if progress:
             progress(-1.0)  # новая попытка — сбрасываем шкалу на плашке
         try:
-            args = [
-                *self._base_args(
-                    proxy=route,
-                    cookies=str(cookie_copy) if cookie_copy else None,
-                    use_cookies=use_cookies, player_client=player_client,
-                    socket_timeout=socket_timeout, retries=retries,
-                ),
-                "--newline",
-                "--no-part",
-                "-f",
-                format_override or format_selector(height, audio_only),
-                "-o",
-                str(dest / "%(id)s.%(ext)s"),
-            ]
-            if section:
-                args += ["--download-sections", f"*{section[0]}-{section[1]}", "--force-keyframes-at-cuts"]
-            if audio_only:
-                args += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
-            else:
-                # Ускоряем большие загрузки: 2 параллельных потока по 10 МБ
-                # (на Render Free больше не стоит — 512 МБ RAM и 0.1 CPU).
-                if not section:
-                    args += ["--http-chunk-size", "10M", "--concurrent-fragments", "2"]
-                args += ["--merge-output-format", "mp4"]
-            args.append(url)
-
-            process = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+            args = self._download_args(
+                url, dest, route=route, height=height, audio_only=audio_only,
+                section=section, use_cookies=use_cookies,
+                player_client=player_client,
+                cookies=str(cookie_copy) if cookie_copy else None,
+                format_override=format_override,
+                socket_timeout=socket_timeout, retries=retries,
             )
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+            except OSError as exc:
+                raise FinalError(
+                    "На сервере не установлен yt-dlp — скачивание сейчас недоступно.",
+                    f"{type(exc).__name__}: {exc}",
+                ) from exc
             assert process.stdout is not None
             tail: list[str] = []
             last_percent = -1.0
             progress_at = time.monotonic()
+            postprocess_sent = False
             while True:
                 # Во время склейки/ремукса ffmpeg молчит долго — это не
                 # зависание. До и во время загрузки прогресс идёт постоянно,
@@ -1632,13 +1741,15 @@ class YtDlp:
                 if line:
                     tail.append(line)
                     del tail[:-20]
-                match = PERCENT_RE.search(line)
-                if match and progress:
-                    value = float(match.group(1).replace(",", "."))
-                    if last_percent < 0 or value - last_percent >= 0.5:
-                        last_percent = value
+                if postprocess and progress and not postprocess_sent:
+                    postprocess_sent = True
+                    progress(DownloadProgress(percent=100.0, stage="postprocess"))
+                stat = parse_progress_line(line)
+                if stat and progress:
+                    if last_percent < 0 or stat.percent - last_percent >= 0.5:
+                        last_percent = stat.percent
                         progress_at = time.monotonic()
-                    progress(value)
+                    progress(stat)
                 if last_percent >= 0 and time.monotonic() - progress_at > STALL_TIMEOUT:
                     process.kill()
                     await process.wait()

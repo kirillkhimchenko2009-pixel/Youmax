@@ -35,6 +35,7 @@ import warp_egress
 from downloader import (
     CLIENT_CANDIDATES,
     DownloadError,
+    DownloadProgress,
     MediaInfo,
     TooLarge,
     YtDlp,
@@ -134,10 +135,12 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.3.0-youmax"
+VERSION = "2.3.1-youmax"
 # Кэш уже скачанных файлов: повторный «Смотреть»/«Скачать» не качает заново.
 CACHE_TTL = 45 * 60.0
-CACHE_MAX_BYTES = 600 * 1024 * 1024
+CACHE_MAX_BYTES = 150 * 1024 * 1024
+# Не держим кэш, если на диске хостинга остаётся меньше этого запаса.
+CACHE_DISK_RESERVE = 150 * 1024 * 1024
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -1135,12 +1138,20 @@ class VideoBot:
                 continue
             entries.append((stat.st_mtime, stat.st_size, item))
         total = sum(size for _, size, _ in entries)
+        try:
+            free = shutil.disk_usage(self._cache_dir).free
+        except OSError:
+            free = None
         for _, size, item in sorted(entries):
-            if total <= self._cache_max_bytes:
+            over_limit = total > self._cache_max_bytes
+            low_disk = free is not None and free < CACHE_DISK_RESERVE
+            if not over_limit and not low_disk:
                 break
             with contextlib.suppress(OSError):
                 item.unlink()
             total -= size
+            if free is not None:
+                free += size
 
     async def _run_job(
         self,
@@ -1348,8 +1359,31 @@ class VideoBot:
         section: tuple[str, str] | None = None,
     ) -> Path:
         max_bytes = (self._settings.max_audio_mb if audio else self._settings.max_video_mb) * 1024 * 1024
+        if session.info.is_live:
+            raise DownloadError(
+                "Это прямой эфир — файлом он не скачается. "
+                "Откройте ролик по ссылке или подождите окончания трансляции."
+            )
         if audio and session.info.duration and session.info.duration > 3600:
             raise DownloadError("Видео длиннее 60 минут — MAX не примет такой аудиофайл.")
+        # Не начинаем загрузку, если на диске заведомо не хватит места:
+        # сначала освобождаем кэш, затем честно говорим пользователю.
+        needed = min(max_bytes, 100 * 1024 * 1024)
+        try:
+            free = shutil.disk_usage(work).free
+        except OSError:
+            free = None
+        if free is not None and free < needed * 3:
+            self._cache_purge()
+            try:
+                free = shutil.disk_usage(work).free
+            except OSError:
+                free = None
+        if free is not None and free < needed:
+            raise DownloadError(
+                "На сервере не хватает свободного места для загрузки. "
+                "Попробуйте качество ниже или повторите позже."
+            )
 
         # Видео сверх лимита больше не ошибка — оно уйдёт файлом. Поэтому
         # намеренно не пересобираем в меньшем качестве: качаем то, что просили.
@@ -1548,18 +1582,43 @@ class VideoBot:
         """
         state: dict[str, Any] = {
             "percent": -1.0, "at": 0.0, "message_id": message_id, "attempt": 0,
-            "started": time.monotonic(),
+            "started": time.monotonic(), "total": 0, "speed": 0.0, "eta": 0,
         }
+
+        def plate(
+            percent: float | None, *, attempt: int, stage: str = "",
+        ) -> str:
+            return download_plate(
+                label, percent, elapsed=time.monotonic() - state["started"],
+                attempt=attempt, total_bytes=int(state["total"]),
+                speed_bps=float(state["speed"]), eta=int(state["eta"]),
+                stage=stage,
+            )
 
         def force(text: str) -> None:
             state["at"] = time.monotonic()
             self._spawn(self._render_progress(target, state, text))
 
-        def report(percent: float) -> None:
+        def report(value: Any) -> None:
+            stage = ""
+            if isinstance(value, DownloadProgress):
+                percent = float(value.percent)
+                if value.total_bytes:
+                    state["total"] = value.total_bytes
+                if value.speed_bps:
+                    state["speed"] = value.speed_bps
+                if value.eta:
+                    state["eta"] = value.eta
+                stage = value.stage
+            else:
+                percent = float(value)
             if percent < 0:
                 state["attempt"] += 1
                 state["percent"] = -1.0
                 state["started"] = time.monotonic()
+                state["total"] = 0
+                state["speed"] = 0.0
+                state["eta"] = 0
                 if state["attempt"] == 1:
                     return  # первая попытка и так показана в стартовом сообщении
                 force(
@@ -1568,11 +1627,13 @@ class VideoBot:
                 )
                 return
             now = time.monotonic()
-            elapsed = now - state["started"]
+            if stage == "postprocess":
+                force(plate(100.0, attempt=state["attempt"], stage="postprocess"))
+                return
             if percent + 1.0 < state["percent"]:
                 # Прогресс пошёл назад (новый файл/фрагмент) — показываем сразу.
                 state["percent"] = percent
-                force(download_plate(label, percent, elapsed=elapsed, attempt=state["attempt"]))
+                force(plate(percent, attempt=state["attempt"]))
                 return
             if now - state["at"] < PROGRESS_INTERVAL:
                 return
@@ -1582,8 +1643,7 @@ class VideoBot:
             state["at"] = now
             self._spawn(
                 self._render_progress(
-                    target, state,
-                    download_plate(label, percent, elapsed=elapsed, attempt=state["attempt"]),
+                    target, state, plate(percent, attempt=state["attempt"]),
                 )
             )
 

@@ -11,7 +11,7 @@ import re
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import parse_qs, urlparse
 
-from downloader import MediaInfo, bitrate_for_height, detect_source
+from downloader import MediaInfo, bitrate_for_height, detect_source, human_size
 from models import Session
 
 TEXT_LIMIT = 4000
@@ -189,18 +189,29 @@ def download_plate(
     elapsed: float = 0.0,
     attempt: int = 0,
     queued: int = 0,
+    total_bytes: int = 0,
+    speed_bps: float = 0.0,
+    eta: int = 0,
+    stage: str = "",
 ) -> str:
-    """Одна понятная строка про загрузку: очередь, прогресс, время."""
+    """Одна понятная строка про загрузку: очередь, прогресс, скорость, время."""
     suffix = f" · попытка {attempt}" if attempt > 1 else ""
     if queued > 0:
         return f"⏳ В очереди за загрузкой… (вы {queued}-й){suffix}"
+    if stage == "postprocess":
+        return f"🎬 Скачано — обрабатываю {label}…"
     if percent is None or percent < 0:
         return f"⏳ Скачиваю {label}…{suffix}"
-    tail = f" · {elapsed:.0f} с" if elapsed >= 3 else ""
-    return (
-        f"⬇️ Скачиваю {label} · {percent:.0f}%{tail}{suffix}\n"
-        f"{progress_bar(percent)}"
-    )
+    parts = [f"⬇️ Скачиваю {label} · {percent:.0f}%"]
+    if total_bytes:
+        parts.append(human_size(total_bytes))
+    if speed_bps:
+        parts.append(f"{human_size(speed_bps)}/с")
+    if eta and percent < 99.5:
+        parts.append(f"осталось {human_duration(eta)}")
+    elif elapsed >= 3:
+        parts.append(f"{elapsed:.0f} с")
+    return f"{' · '.join(parts)}{suffix}\n{progress_bar(percent)}"
 
 
 def playlist_link(link: str) -> str | None:

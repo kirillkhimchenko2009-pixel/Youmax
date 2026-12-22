@@ -24,7 +24,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import httpx
 
@@ -129,7 +129,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.2.7-youmax"
+VERSION = "2.2.8-youmax"
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
@@ -325,6 +325,10 @@ class VideoBot:
         self._active_jobs: set[tuple[int, str, str]] = set()
         self._pending_links: set[tuple[int, str]] = set()
         self._pending_searches: set[tuple[int, str]] = set()
+        # Защита от повторной доставки одного вебхука MAX: храним ключи
+        # обновлений несколько минут, чтобы не скачать/не ответить дважды.
+        self._seen_updates: dict[str, float] = {}
+        self._seen_updates_cleanup = 0.0
 
     async def _notify_callback(self, callback_id: str, note: str) -> None:
         """Одно всплывающее уведомление на нажатие кнопки."""
@@ -442,7 +446,41 @@ class VideoBot:
         else:
             await self._send_start(target)
 
+    @staticmethod
+    def _update_key(update: Mapping[str, Any]) -> str:
+        """Стабильный ключ обновления для защиты от дублей вебхука."""
+        direct = update.get("update_id") or update.get("id")
+        if direct:
+            return f"id:{direct}"
+        kind = update.get("update_type")
+        if kind == "message_callback":
+            callback = update.get("callback") or {}
+            callback_id = callback.get("callback_id")
+            if callback_id:
+                return f"cb:{callback_id}"
+            return ""
+        message = update.get("message") or update
+        body = message.get("body") if isinstance(message, Mapping) else None
+        mid = (body or {}).get("mid") if isinstance(body, Mapping) else None
+        ts = update.get("timestamp") if isinstance(update, Mapping) else None
+        if mid:
+            return f"msg:{mid}:{ts or ''}"
+        return ""
+
     async def handle_update(self, update: Mapping[str, Any]) -> None:
+        key = self._update_key(update)
+        if key:
+            now = time.monotonic()
+            if now - self._seen_updates_cleanup > 60:
+                self._seen_updates = {
+                    item: ts for item, ts in self._seen_updates.items()
+                    if now - ts < 300
+                }
+                self._seen_updates_cleanup = now
+            if key in self._seen_updates:
+                log.info("Пропускаю повторное обновление %s", key)
+                return
+            self._seen_updates[key] = now
         kind = update.get("update_type")
         try:
             if kind == "message_created":
@@ -551,6 +589,11 @@ class VideoBot:
             return
         if action == "search":
             await self._send_search_prompt(target)
+            return
+        if action == "rq":
+            query = unquote(sid).strip()
+            if query:
+                await self._search(target, query)
             return
         if action in {"trend", "trendpage"}:
             category = sid or "all"
@@ -968,10 +1011,19 @@ class VideoBot:
                     hint = "\n📦 Ролик большой — пришлю его файлом, не в плеере."
             # Одна плашка на всю загрузку: если сообщения ещё нет — создаём
             # и запоминаем его id, чтобы потом заменить на «✅ Готово».
-            start_text = f"⏳ Скачиваю {label}…{hint}"
+            queued = self._semaphore.locked()
+            start_text = (
+                "⏳ В очереди за загрузкой…" if queued
+                else f"⏳ Скачиваю {label}…{hint}"
+            )
             message_id = await self._safe_render(target, message_id, start_text) or message_id
             download_started = time.monotonic()
             async with self._semaphore:
+                if queued:
+                    await self._safe_render(
+                        target, message_id, f"⏳ Скачиваю {label}…{hint}",
+                    )
+                download_started = time.monotonic()
                 path = await self._fetch(
                     session, work, target, message_id, label,
                     height=height, audio=audio, section=section,
@@ -1021,7 +1073,10 @@ class VideoBot:
                 target, message_id,
                 f"😔 Файл больше {self._settings.max_video_mb} МБ — столько MAX не принимает.\n"
                 "Выберите качество ниже или откройте видео по ссылке.",
-                keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
+                keyboard=[[
+                    {"type": "callback", "text": "⬇ Другое качество", "payload": f"quality|{session.sid}"},
+                    {"type": "link", "text": "🔗 Открыть", "url": session.url},
+                ]],
             )
         except DownloadError as exc:
             log.info("Ошибка скачивания: %s", exc.details or exc)
@@ -1032,14 +1087,20 @@ class VideoBot:
             )
             await self._safe_render(
                 target, message_id, f"❌ {html.escape(exc.user_message)}",
-                keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
+                keyboard=[[
+                    {"type": "callback", "text": "⬇ Другое качество", "payload": f"quality|{session.sid}"},
+                    {"type": "link", "text": "🔗 Открыть", "url": session.url},
+                ]],
             )
         except MaxApiError as exc:
             log.warning("MAX не принял файл: %s", exc)
             await self._safe_render(
                 target, message_id,
                 "❌ MAX отклонил загрузку файла. Попробуйте другое качество или позже.",
-                keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
+                keyboard=[[
+                    {"type": "callback", "text": "⬇ Другое качество", "payload": f"quality|{session.sid}"},
+                    {"type": "link", "text": "🔗 Открыть", "url": session.url},
+                ]],
             )
         except asyncio.CancelledError:
             raise
@@ -1047,7 +1108,10 @@ class VideoBot:
             log.exception("Неожиданная ошибка при скачивании")
             await self._safe_render(
                 target, message_id, "❌ Что-то пошло не так. Попробуйте ещё раз.",
-                keyboard=[[{"type": "link", "text": "🔗 Открыть", "url": session.url}]],
+                keyboard=[[
+                    {"type": "callback", "text": "⬇ Другое качество", "payload": f"quality|{session.sid}"},
+                    {"type": "link", "text": "🔗 Открыть", "url": session.url},
+                ]],
             )
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -1398,12 +1462,23 @@ class VideoBot:
             "",
             "Выберите, где искать: тренды по категориям, Shorts или поиск по названию.",
         ]
+        rows = find_keyboard()
         if recent:
             lines.extend(["", "Недавние запросы: " + ", ".join(f"«{html.escape(q)}»" for q in recent)])
+            # Недавние запросы — сразу кнопками: повторный поиск в один тап.
+            query_rows = [
+                [{
+                    "type": "callback",
+                    "text": f"🔍 {_short_button(q, 30)}",
+                    "payload": f"rq|{quote(q, safe='')}",
+                }]
+                for q in recent
+            ]
+            rows = rows[:-1] + query_rows + rows[-1:]
         await self._api.send_message(
             **target,
             text=fit_lines(lines, TEXT_LIMIT),
-            keyboard=find_keyboard(),
+            keyboard=rows,
         )
 
     async def _send_search_prompt(self, target: dict[str, int]) -> None:

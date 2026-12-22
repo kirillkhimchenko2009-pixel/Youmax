@@ -824,6 +824,25 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         final = next(msg for msg in api.sent if msg.get("attachments"))
         self.assertEqual(final["attachments"][0]["type"], "file")
 
+    async def test_failed_job_offers_quality_screen(self) -> None:
+        class BrokenYtDlp(FakeYtDlp):
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
+                raise TooLarge("не влез")
+
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, BrokenYtDlp(), Settings(token="t", work_dir=Path(tmp)))
+            session = Session(
+                sid="s5", url="https://youtu.be/x",
+                info=MediaInfo(url="https://youtu.be/x", title="T"),
+                created=0.0,
+            )
+            await bot._run_job({"chat_id": 1}, "mid-5", session, height=720, audio=False)
+
+        final = api.edited[-1][1]
+        payloads = [b.get("payload", "") for row in final["keyboard"] for b in row]
+        self.assertIn("quality|s5", payloads)
+
     async def test_watch_job_creates_one_progress_and_marks_done(self) -> None:
         api = FakeApi()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1079,6 +1098,39 @@ class UiFlowTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertFalse(bot._store.notify(5))
             self.assertTrue(api.edited)
+
+    async def test_duplicate_webhook_update_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            update = {
+                "update_type": "message_callback",
+                "callback": {"payload": "home", "callback_id": "cb-dup"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            }
+            await bot.handle_update(update)
+            await bot.handle_update(update)
+            self.assertEqual(len(api.sent), 1)
+
+    async def test_find_screen_has_recent_search_buttons(self) -> None:
+        from urllib.parse import unquote
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            bot._store.add_event(5, "search", query="коты и собаки")
+            await bot._send_find({"user_id": 5})
+            payloads = [
+                b.get("payload", "")
+                for row in api.sent[-1]["keyboard"] for b in row
+            ]
+            recent = next(p for p in payloads if p.startswith("rq|"))
+            self.assertEqual(unquote(recent.split("|", 1)[1]), "коты и собаки")
+            await bot._on_callback({
+                "callback": {"payload": recent, "callback_id": "cb-rq"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertTrue(any("Ищу" in msg.get("text", "") for msg in api.sent))
 
     async def test_personal_feed_uses_interests_and_cache(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

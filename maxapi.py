@@ -239,6 +239,19 @@ class MaxClient:
                 limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
             )
             response = await self._http.request(method, path, **kwargs)
+        # 429 — запрос отклонён без обработки, его безопасно повторить.
+        for attempt in range(2):
+            if response.status_code != 429:
+                break
+            retry_after = response.headers.get("Retry-After") or ""
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                delay = 1.0 * (attempt + 1)
+            delay = max(0.2, min(5.0, delay))
+            log.warning("MAX API 429 — повтор через %.1f с", delay)
+            await asyncio.sleep(delay)
+            response = await self._http.request(method, path, **kwargs)
         if response.status_code >= 400:
             try:
                 payload: Any = response.json()

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import html
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from downloader import MediaInfo, bitrate_for_height, detect_source
@@ -120,9 +120,14 @@ def cover_attachment(url: str) -> dict[str, Any]:
 
 def start_text(max_mb: int) -> str:
     return (
-        "<b>Youmax</b>\n"
-        "YouTube в MAX: смотреть, скачивать и находить видео прямо в чате.\n\n"
-        "Выберите раздел ниже или просто пришлите ссылку/название."
+        "<b>Youmax</b> — YouTube прямо в чате.\n"
+        "Пришлите ссылку или название — покажу карточку, включу видео "
+        "в плеере MAX или скачаю файл.\n\n"
+        "▶ <b>Смотреть</b> — лента под ваши интересы\n"
+        "🔎 <b>Найти</b> — тренды, Shorts, поиск и плейлисты\n"
+        "📚 <b>Моё</b> — история, «Позже», подписки и статистика\n\n"
+        "<i>Понимаю обычные ссылки, Shorts, VK Видео и плейлисты YouTube. "
+        f"Файлы — до {max_mb} МБ.</i>"
     )
 
 
@@ -146,6 +151,87 @@ def find_keyboard() -> list[list[dict[str, Any]]]:
         [{"type": "callback", "text": "🔍 Поиск по названию", "payload": "search"}],
         [{"type": "callback", "text": "🏠 Меню", "payload": "home"}],
     ]
+
+
+def plural(value: int, one: str, few: str, many: str) -> str:
+    """Русское склонение по числу: 1 ролик, 2 ролика, 5 роликов."""
+    value = abs(int(value))
+    if value % 10 == 1 and value % 100 != 11:
+        return one
+    if 2 <= value % 10 <= 4 and not 12 <= value % 100 <= 14:
+        return few
+    return many
+
+
+def library_summary(rows: Iterable[Any] | None) -> str:
+    """«5 роликов · 42:10» — сколько всего и как долго смотреть."""
+    items = [row for row in (rows or ()) if row is not None]
+    if not items:
+        return ""
+    total = sum(int(getattr(item, "duration", 0) or 0) for item in items)
+    count = len(items)
+    head = f"{count} {plural(count, 'ролик', 'ролика', 'роликов')}"
+    if total:
+        head += f" · {human_duration(total)}"
+    return head
+
+
+def progress_bar(percent: float, width: int = 10) -> str:
+    """Полоска прогресса: работает в любом чате, без картинок и шрифтов."""
+    filled = max(0, min(width, int(round(width * max(0.0, float(percent)) / 100))))
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def download_plate(
+    label: str,
+    percent: float | None,
+    *,
+    elapsed: float = 0.0,
+    attempt: int = 0,
+    queued: int = 0,
+) -> str:
+    """Одна понятная строка про загрузку: очередь, прогресс, время."""
+    suffix = f" · попытка {attempt}" if attempt > 1 else ""
+    if queued > 0:
+        return f"⏳ В очереди за загрузкой… (вы {queued}-й){suffix}"
+    if percent is None or percent < 0:
+        return f"⏳ Скачиваю {label}…{suffix}"
+    tail = f" · {elapsed:.0f} с" if elapsed >= 3 else ""
+    return (
+        f"⬇️ Скачиваю {label} · {percent:.0f}%{tail}{suffix}\n"
+        f"{progress_bar(percent)}"
+    )
+
+
+def playlist_link(link: str) -> str | None:
+    """Ссылка на плейлист YouTube, если в ссылке есть list= (кроме миксов RD…)."""
+    raw = (link or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.hostname or "").lower()
+    if not (host.endswith("youtube.com") or host.endswith("youtu.be")):
+        return None
+    query = parse_qs(parsed.query)
+    playlist_id = (query.get("list") or [""])[0]
+    if not playlist_id or playlist_id.startswith("RD"):
+        return None
+    return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+
+def playlist_url(link: str) -> str | None:
+    """Ссылка на плейлист, если в ней нет отдельного ролика (v=…).
+
+    Ссылку с роликом и списком открываем карточкой: человек выбрал видео,
+    а «📃 Весь плейлист» будет в разделе «⋯ Ещё».
+    """
+    raw = (link or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    if (parse_qs(parsed.query).get("v") or [""])[0]:
+        return None
+    return playlist_link(raw)
 
 
 def short_button(text: str, limit: int = 38) -> str:

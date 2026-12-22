@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS history (
     channel TEXT NOT NULL DEFAULT '',
     url TEXT NOT NULL,
     ts REAL NOT NULL,
+    duration INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, ts)
 );
 CREATE TABLE IF NOT EXISTS saved (
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS saved (
     channel TEXT NOT NULL DEFAULT '',
     url TEXT NOT NULL,
     ts REAL NOT NULL,
+    duration INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, video_id)
 );
 CREATE TABLE IF NOT EXISTS liked (
@@ -97,6 +99,7 @@ class VideoRow:
     channel: str
     url: str
     ts: float = 0.0
+    duration: int = 0
 
 
 class Store:
@@ -107,8 +110,20 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(path), check_same_thread=False)
         self._db.executescript(SCHEMA)
+        self._migrate()
         self._db.commit()
         log.info("База открыта: %s", path)
+
+    def _migrate(self) -> None:
+        """Добавляет новые колонки в старые базы без потери данных."""
+        for table in ("history", "saved", "liked"):
+            columns = {
+                str(row[1]) for row in self._db.execute(f"PRAGMA table_info({table})")
+            }
+            if "duration" not in columns:
+                self._db.execute(
+                    f"ALTER TABLE {table} ADD COLUMN duration INTEGER NOT NULL DEFAULT 0"
+                )
 
     def close(self) -> None:
         with_suppress = getattr(self._db, "close", None)
@@ -238,6 +253,45 @@ class Store:
         self._db.execute("DELETE FROM interests WHERE user_id=?", (user_id,))
         self._db.commit()
 
+    def stats(self, user_id: int) -> dict[str, int]:
+        """Цифры для экрана «Статистика»: что накопилось и сколько смотреть."""
+        row = self._db.execute(
+            "SELECT "
+            "(SELECT COUNT(*) FROM history WHERE user_id=?),"
+            "(SELECT COALESCE(SUM(duration), 0) FROM history WHERE user_id=?),"
+            "(SELECT COUNT(*) FROM saved WHERE user_id=?),"
+            "(SELECT COUNT(*) FROM liked WHERE user_id=?),"
+            "(SELECT COUNT(*) FROM subs WHERE user_id=?),"
+            "(SELECT COUNT(*) FROM hidden WHERE user_id=?),"
+            "(SELECT COUNT(*) FROM events WHERE user_id=? AND kind='search'),"
+            "(SELECT COUNT(*) FROM events WHERE user_id=? AND kind IN ('download','watch'))",
+            (user_id,) * 8,
+        ).fetchone()
+        keys = (
+            "history", "seconds", "saved", "liked", "subs", "hidden",
+            "searches", "downloads",
+        )
+        return {key: int(value or 0) for key, value in zip(keys, row or ())}
+
+    def top_channels(self, user_id: int, limit: int = 3) -> list[tuple[str, float]]:
+        """Самые сильные каналы пользователя: (название, вес)."""
+        rows = self._db.execute(
+            "SELECT value, weight FROM interests "
+            "WHERE user_id=? AND kind='channel' AND weight > 0 "
+            "ORDER BY weight DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [(str(value), float(weight)) for value, weight in rows]
+
+    def top_categories(self, user_id: int, limit: int = 3) -> list[tuple[str, float]]:
+        rows = self._db.execute(
+            "SELECT value, weight FROM interests "
+            "WHERE user_id=? AND kind='category' AND weight > 0 "
+            "ORDER BY weight DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [(str(value), float(weight)) for value, weight in rows]
+
     def recent_searches(self, user_id: int, limit: int = 5) -> list[str]:
         rows = self._db.execute(
             "SELECT query FROM events WHERE user_id=? AND kind='search' AND query != '' "
@@ -285,8 +339,9 @@ class Store:
 
     def _add_video(self, table: str, user_id: int, item: dict[str, object]) -> None:
         self._db.execute(
-            f"INSERT OR REPLACE INTO {table}(user_id, video_id, title, channel, url, ts) "
-            "VALUES(?,?,?,?,?,?)",
+            f"INSERT OR REPLACE INTO {table}"
+            "(user_id, video_id, title, channel, url, ts, duration) "
+            "VALUES(?,?,?,?,?,?,?)",
             (
                 user_id,
                 str(item.get("video_id") or ""),
@@ -294,13 +349,14 @@ class Store:
                 str(item.get("channel") or ""),
                 str(item.get("url") or ""),
                 time.time(),
+                int(item.get("duration") or 0),
             ),
         )
         self._db.commit()
 
     def _list_videos(self, table: str, user_id: int, limit: int = 20) -> list[VideoRow]:
         rows = self._db.execute(
-            f"SELECT video_id, title, channel, url, ts FROM {table} "
+            f"SELECT video_id, title, channel, url, ts, duration FROM {table} "
             f"WHERE user_id=? ORDER BY ts DESC LIMIT ?",
             (user_id, limit),
         ).fetchall()
@@ -367,8 +423,9 @@ class Store:
 
     def subscribe(self, user_id: int, channel_id: str, channel_title: str) -> None:
         self._db.execute(
-            "INSERT OR REPLACE INTO subs(user_id, channel_id, channel_title, last_video_id, ts) "
-            "VALUES(?,?,?,?,?)",
+            "INSERT INTO subs(user_id, channel_id, channel_title, last_video_id, ts) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(user_id, channel_id) DO UPDATE SET "
+            "channel_title=excluded.channel_title",
             (user_id, channel_id, channel_title, "", time.time()),
         )
         self._db.commit()

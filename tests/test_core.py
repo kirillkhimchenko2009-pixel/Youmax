@@ -51,6 +51,29 @@ from maxapi import MaxApiError, MaxClient, _default_no_proxy, _valid_proxy
 
 
 class LinkTests(unittest.TestCase):
+    def test_fragment_in_seconds(self) -> None:
+        from bot import FRAGMENT_RE
+
+        self.assertEqual(FRAGMENT_RE.fullmatch("90-150").groups(), ("90", "150"))
+
+    def test_dotenv_with_windows_bom(self) -> None:
+        from bot import load_dotenv
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            path = Path(directory) / ".env"
+            path.write_text("MAX_BOT_TOKEN=test", encoding="utf-8-sig")
+            load_dotenv(str(path))
+            self.assertEqual(os.environ.get("MAX_BOT_TOKEN"), "test")
+
+    def test_repeat_subscription_keeps_last_video(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Store(Path(directory) / "test.db")
+            db.subscribe(1, "channel", "Old")
+            db.mark_last_video(1, "channel", "video")
+            db.subscribe(1, "channel", "New")
+            self.assertEqual(db.channels_to_check(), [(1, "channel", "New", "video")])
+            db.close()
+
     def test_extract_link(self) -> None:
         self.assertEqual(extract_link("смотри https://youtu.be/abc?t=1, круто"), "https://youtu.be/abc?t=1")
         self.assertIsNone(extract_link("просто текст без ссылки"))
@@ -1724,6 +1747,210 @@ class RecommendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item.video_id for item in items], ["n", "t"])
             self.assertIn("Потому что вам нравится «Любимый»", reasons[0])
             self.assertEqual(reasons[1], "Популярное сейчас")
+
+
+class UpgradeTests(unittest.IsolatedAsyncioTestCase):
+    def test_playlist_urls(self) -> None:
+        from ui import playlist_link, playlist_url
+
+        self.assertEqual(
+            playlist_url("https://www.youtube.com/playlist?list=PLabc123"),
+            "https://www.youtube.com/playlist?list=PLabc123",
+        )
+        self.assertEqual(
+            playlist_url("https://www.youtube.com/watch?v=xyz&list=PLabc123"),
+            None,
+        )
+        self.assertEqual(
+            playlist_link("https://www.youtube.com/watch?v=xyz&list=PLabc123"),
+            "https://www.youtube.com/playlist?list=PLabc123",
+        )
+        self.assertIsNone(playlist_url("https://www.youtube.com/watch?v=xyz"))
+        self.assertIsNone(playlist_url("https://www.youtube.com/playlist?list=RDxyz"))
+        self.assertIsNone(playlist_url("https://vk.com/video-1_2"))
+
+    def test_progress_plate_has_bar_and_queue(self) -> None:
+        from ui import download_plate, progress_bar
+
+        self.assertEqual(progress_bar(50), "▰▰▰▰▰▱▱▱▱▱")
+        self.assertEqual(progress_bar(0), "▱" * 10)
+        self.assertEqual(progress_bar(150), "▰" * 10)
+        plate = download_plate("720p", 42.0, elapsed=7.0)
+        self.assertIn("42%", plate)
+        self.assertIn("7 с", plate)
+        self.assertIn("▰", plate)
+        self.assertIn("Скачиваю 720p", plate)
+        self.assertIn("вы 2-й", download_plate("720p", None, queued=2))
+        self.assertIn("попытка 2", download_plate("720p", 10.0, attempt=2))
+
+    def test_store_duration_and_stats(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = Store(Path(tmp) / "s.db")
+            store.add_history(1, {"video_id": "a", "title": "A", "url": "u", "duration": 120})
+            store.add_history(1, {"video_id": "b", "title": "B", "url": "u", "duration": 30})
+            store.add_saved(1, {"video_id": "a", "title": "A", "url": "u", "duration": 120})
+            store.add_liked(1, {"video_id": "b", "title": "B", "url": "u"})
+            store.subscribe(1, "@c", "Канал")
+            store.add_event(1, "search", query="коты")
+            store.add_event(1, "like", channel="Канал", weight=3.0)
+            stats = store.stats(1)
+            self.assertEqual(stats["history"], 2)
+            self.assertEqual(stats["seconds"], 150)
+            self.assertEqual(stats["saved"], 1)
+            self.assertEqual(stats["liked"], 1)
+            self.assertEqual(stats["subs"], 1)
+            self.assertEqual(stats["searches"], 1)
+            self.assertEqual(store.top_channels(1), [("Канал", 3.0)])
+            self.assertEqual(store.history(1)[0].duration, 30)
+            store.close()
+
+    def test_old_database_is_migrated(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = Path(tmp) / "old.db"
+            db = sqlite3.connect(path)
+            db.executescript(
+                "CREATE TABLE history (user_id INTEGER NOT NULL, video_id TEXT NOT NULL, "
+                "title TEXT NOT NULL, channel TEXT NOT NULL DEFAULT '', url TEXT NOT NULL, "
+                "ts REAL NOT NULL, PRIMARY KEY (user_id, ts));"
+                "INSERT INTO history VALUES (1, 'v', 'T', '', 'u', 1);"
+            )
+            db.commit()
+            db.close()
+            store = Store(path)
+            self.assertEqual(store.history(1)[0].duration, 0)
+            store.add_history(1, {"video_id": "v2", "title": "T2", "url": "u", "duration": 99})
+            self.assertEqual(store.stats(1)["seconds"], 99)
+            store.close()
+
+    async def test_playlist_feed_paginates(self) -> None:
+        from ui import playlist_url
+
+        class PlaylistCatalog:
+            def __init__(self) -> None:
+                self.pages: list[int] = []
+
+            async def playlist(self, url, limit=5, page=1):
+                self.pages.append(page)
+                return [
+                    MediaInfo(url=f"https://youtu.be/p{page}", title=f"Ролик {page}",
+                              duration=60, video_id=f"p{page}"),
+                ]
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            catalog = PlaylistCatalog()
+            bot._catalog = catalog  # type: ignore[assignment]
+            url = "https://www.youtube.com/playlist?list=PLtest"
+            spawned: list[object] = []
+            real_spawn = bot._spawn
+            bot._spawn = lambda coro: (spawned.append(coro), coro.close())  # type: ignore[method-assign]
+            await bot._on_message({
+                "body": {"text": url}, "sender": {"user_id": 5},
+                "recipient": {"user_id": 5},
+            })
+            self.assertEqual(len(spawned), 1)
+            spawned.clear()
+            bot._spawn = real_spawn  # type: ignore[method-assign]
+            await bot._send_playlist({"user_id": 5}, url, page=1)
+            message = api.sent[-1]
+            payloads = [b.get("payload", "") for row in message["keyboard"] for b in row]
+            self.assertTrue(any(p.startswith("pl|") and p.endswith("|2") for p in payloads))
+            await bot._on_callback({
+                "callback": {"payload": next(p for p in payloads if p.endswith("|2")), "callback_id": "cb"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            await asyncio.sleep(0.05)
+            self.assertIn(2, catalog.pages)
+            self.assertIsNotNone(playlist_url(url))
+
+    async def test_cached_file_is_not_downloaded_twice(self) -> None:
+        downloads = {"n": 0}
+
+        class CountingYtDlp(FakeYtDlp):
+            async def download(self, url, dest, **kwargs):
+                downloads["n"] += 1
+                return await super().download(url, dest, **kwargs)
+
+        api = FakeApi()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = VideoBot(api, CountingYtDlp(), Settings(token="t", work_dir=Path(tmp)))
+            session = Session(
+                sid="s-cache", url="https://youtu.be/cache",
+                info=MediaInfo(url="https://youtu.be/cache", title="Кэш", video_id="cache"),
+                created=0.0,
+            )
+            await bot._run_job({"chat_id": 1}, "mid-1", session, height=720, audio=False)
+            await bot._run_job({"chat_id": 1}, "mid-2", session, height=720, audio=False)
+            # Другое качество — другой файл, его качаем.
+            await bot._run_job({"chat_id": 1}, "mid-3", session, height=480, audio=False)
+            self.assertEqual(downloads["n"], 2)
+            self.assertEqual(len(api.uploads), 3)
+            self.assertTrue(any(
+                "уже скачивали" in kwargs.get("text", "")
+                for _, kwargs in api.edited
+            ))
+            # Просроченный кэш не используется и вычищается.
+            for item in bot._cache_dir.iterdir():
+                os.utime(item, (1, 1))
+            self.assertIsNone(bot._cache_lookup(session, 720, False))
+            bot._cache_purge()
+            self.assertEqual(list(bot._cache_dir.iterdir()), [])
+
+    async def test_stats_screen_shows_numbers(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            bot._store.add_history(5, {"video_id": "v1", "title": "Ролик", "url": "u", "duration": 125})
+            bot._store.add_liked(5, {"video_id": "v1", "title": "Ролик", "url": "u"})
+            bot._store.add_event(5, "like", channel="Канал", weight=3.0)
+            await bot._send_stats({"user_id": 5})
+            text = api.sent[-1]["text"]
+            self.assertIn("Ваша статистика", text)
+            self.assertIn("2:05", text)
+            self.assertIn("Канал", text)
+            self.assertIn("Понравилось", text)
+            payloads = [b.get("payload", "") for row in api.sent[-1]["keyboard"] for b in row]
+            self.assertIn("goto|library", payloads)
+
+    async def test_commands_open_sections(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            await bot._on_message({
+                "body": {"text": "/stats"}, "sender": {"user_id": 5},
+                "recipient": {"user_id": 5},
+            })
+            await bot._on_message({
+                "body": {"text": "/later"}, "sender": {"user_id": 5},
+                "recipient": {"user_id": 5},
+            })
+            await asyncio.sleep(0.05)
+            texts = [msg.get("text", "") for msg in api.sent]
+            self.assertTrue(any("Ваша статистика" in text for text in texts))
+            self.assertTrue(any("Смотреть позже" in text for text in texts))
+
+    async def test_failed_job_has_retry_button(self) -> None:
+        class BrokenYtDlp(FakeYtDlp):
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
+                raise DownloadError("сеть отвалилась")
+
+        api = FakeApi()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = VideoBot(api, BrokenYtDlp(), Settings(token="t", work_dir=Path(tmp)))
+            session = Session(
+                sid="s7", url="https://youtu.be/x",
+                info=MediaInfo(url="https://youtu.be/x", title="T", video_id="x"),
+                created=0.0,
+            )
+            await bot._run_job({"chat_id": 1}, "mid-7", session, height=720, audio=False)
+        payloads = [
+            b.get("payload", "")
+            for row in api.edited[-1][1]["keyboard"] for b in row
+        ]
+        self.assertIn("retry|s7|720", payloads)
 
 
 if __name__ == "__main__":

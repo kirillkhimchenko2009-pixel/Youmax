@@ -120,13 +120,13 @@ def cover_attachment(url: str) -> dict[str, Any]:
 
 def start_text(max_mb: int) -> str:
     return (
-        "<b>Youmax</b> — YouTube прямо в чате.\n"
+        "<b>Youmax</b> — видео из YouTube, VK и Rutube прямо в чате.\n"
         "Пришлите ссылку или название — покажу карточку, включу видео "
         "в плеере MAX или скачаю файл.\n\n"
         "▶ <b>Смотреть</b> — лента под ваши интересы\n"
         "🔎 <b>Найти</b> — тренды, Shorts, поиск и плейлисты\n"
         "📚 <b>Моё</b> — история, «Позже», подписки и статистика\n\n"
-        "<i>Понимаю обычные ссылки, Shorts, VK Видео и плейлисты YouTube. "
+        "<i>Понимаю YouTube (Shorts, плейлисты), VK Видео и Rutube. "
         f"Файлы — до {max_mb} МБ.</i>"
     )
 

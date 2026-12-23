@@ -47,7 +47,13 @@ from downloader import (
     pick_thumbnail,
 )
 from store import Store
-from maxapi import MaxApiError, MaxClient, _default_no_proxy, _valid_proxy
+from maxapi import (
+    VIDEO_READY_DELAYS,
+    MaxApiError,
+    MaxClient,
+    _default_no_proxy,
+    _valid_proxy,
+)
 
 
 class LinkTests(unittest.TestCase):
@@ -83,7 +89,17 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(detect_source("https://youtu.be/1"), "youtube")
         self.assertEqual(detect_source("https://vk.com/video-1_2"), "vk")
         self.assertEqual(detect_source("https://vkvideo.ru/video-1_2"), "vk")
+        self.assertEqual(detect_source("https://rutube.ru/video/0123456789abcdef0123456789abcdef/"), "rutube")
+        self.assertEqual(detect_source("https://rutube.ru/play/embed/0123456789abcdef0123456789abcdef"), "rutube")
         self.assertEqual(detect_source("https://example.com/v/1"), "other")
+
+    def test_start_text_mentions_supported_sources(self) -> None:
+        from ui import start_text
+
+        text = start_text(240)
+        self.assertIn("VK", text)
+        self.assertIn("Rutube", text)
+        self.assertIn("240", text)
 
     def test_duration(self) -> None:
         self.assertEqual(human_duration(90), "1:30")
@@ -215,6 +231,52 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[args.index("--ffmpeg-location") + 1], "/usr/bin/ffmpeg")
         self.assertNotIn("--ffmpeg-location", YtDlp("yt-dlp", ffmpeg="")._base_args())
 
+    def test_youtube_only_extractor_args_and_cookies(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            master = Path(tmp) / "cookies.txt"
+            master.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tLOGIN_INFO\tlogin\n",
+                encoding="utf-8",
+            )
+            ytdlp = YtDlp(
+                "yt-dlp", cookies=str(master), ffmpeg="",
+                pot_url="http://127.0.0.1:4416", pot_plugin_dir="/opt/youmax/pot/plugin_root",
+            )
+            yt_args = ytdlp._base_args(source="youtube")
+            self.assertIn("--cookies", yt_args)
+            self.assertIn("--plugin-dirs", yt_args)
+            self.assertIn("youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416", yt_args)
+            self.assertTrue(any(
+                "youtube:player_skip=webpage" in item for item in yt_args
+            ))
+            # VK и Rutube не должны получать YouTube-клиентов, PO Token и cookies.
+            for source in ("vk", "rutube", "other"):
+                args = ytdlp._base_args(source=source)
+                joined = " ".join(args)
+                self.assertNotIn("--cookies", args)
+                self.assertNotIn("--plugin-dirs", args)
+                self.assertNotIn("player_skip=webpage", joined)
+                self.assertNotIn("youtubepot", joined)
+                self.assertEqual(ytdlp._attempts_for(source), [(False, None)])
+            self.assertEqual(len(ytdlp._attempts_for("youtube")), 2)
+
+    def test_routes_prioritize_direct_and_are_per_source(self) -> None:
+        ytdlp = YtDlp("yt-dlp", proxy="http://127.0.0.1:1080", ffmpeg="")
+        ytdlp._good_routes["youtube"] = "http://127.0.0.1:1080"
+        ytdlp._good_routes["vk"] = None
+        self.assertEqual(ytdlp._routes("youtube"), ["http://127.0.0.1:1080", None])
+        self.assertEqual(ytdlp._routes("vk"), [None, "http://127.0.0.1:1080"])
+        # Блокировка YouTube не переключает VK/Rutube на прокси.
+        ytdlp._direct_blocked["youtube"] = 10**18
+        self.assertEqual(ytdlp._routes("youtube"), ["http://127.0.0.1:1080", None])
+        self.assertEqual(ytdlp._routes("rutube"), ["http://127.0.0.1:1080", None])
+        # Явный proxy=None — прямой маршрут, а не подстановка self.proxy.
+        self.assertNotIn("--proxy", ytdlp._base_args(proxy=None))
+        self.assertIn("--proxy", ytdlp._base_args())
+
     async def test_ytdlp_uses_isolated_cookie_copy_and_keeps_master(self) -> None:
         import tempfile
         from unittest.mock import AsyncMock
@@ -251,15 +313,15 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             master.write_text(original, encoding="utf-8")
             ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
             with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
-                out = await ytdlp._run("https://example.com", ["--dump-single-json"])
+                out = await ytdlp._run(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    ["--dump-single-json"],
+                )
 
             self.assertEqual(out, b"{}")
-            # После «не бот» другие анонимные клиенты с того же IP не нужны —
-            # сразу переходим к cookies.
-            self.assertEqual(len(calls), 2)
-            for call in calls[:-1]:
-                self.assertNotIn("--cookies", call)
-                self.assertNotIn("--cookies-from-browser", call)
+            # Авторизованные cookies — первая попытка для YouTube.
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--cookies", calls[0])
             self.assertNotEqual(captured["cookie_arg"], str(master))
             self.assertTrue(Path(captured["cookie_arg"]).name.startswith("youmax-cookies-"))
             # Исходный файл не тронут, временная копия удалена после запуска.
@@ -285,19 +347,20 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             master = Path(tmp) / "cookies.txt"
             master.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
-            ytdlp = YtDlp("yt-dlp", cookies=str(master), cookies_from_browser="chrome", ffmpeg="")
-            self.assertTrue(ytdlp.cookies_authenticated())
+            ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
+            self.assertFalse(ytdlp.cookies_authenticated())
             with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
-                await ytdlp._run("https://example.com", ["--dump-single-json"])
+                await ytdlp._run(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    ["--dump-single-json"],
+                )
 
-            # Если анонимный запрос прошёл, cookies не передаются вовсе.
+            # Без входа в cookies попытка анонимная, cookies не передаются.
             self.assertNotIn("--cookies", seen["args"])
             self.assertNotIn("--cookies-from-browser", seen["args"])
             self.assertEqual(master.read_text(encoding="utf-8"), "# Netscape HTTP Cookie File\n")
 
-    async def test_download_falls_back_to_cookies_after_block(self) -> None:
-        from unittest.mock import AsyncMock
-
+    async def test_download_tries_anonymous_after_cookie_block(self) -> None:
         from downloader import BlockedError
 
         attempts: list[bool] = []
@@ -306,7 +369,7 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         async def fake_download_via(url, dest, route, **kwargs):
             attempts.append(kwargs["use_cookies"])
             clients.append(kwargs["player_client"])
-            if not kwargs["use_cookies"]:
+            if kwargs["use_cookies"]:
                 raise BlockedError("Sign in to confirm you're not a bot")
             return dest / "ok.mp4"
 
@@ -320,12 +383,60 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             )
             ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
             with patch.object(ytdlp, "_download_via", side_effect=fake_download_via):
-                path = await ytdlp.download("https://example.com", dest, max_bytes=1024)
+                path = await ytdlp.download(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    dest, max_bytes=1024,
+                )
         self.assertEqual(path, dest / "ok.mp4")
-        # После «Sign in to confirm you're not a bot» другие анонимные клиенты
-        # с того же IP не нужны — сразу пробуем cookies, затем запасной канал.
+        # Сначала cookies, затем один анонимный клиент на том же маршруте.
+        self.assertEqual(attempts, [True, False])
         self.assertEqual(clients, [None, None])
-        self.assertEqual(attempts, [False, True])
+
+    async def test_vk_and_rutube_use_single_anonymous_attempt(self) -> None:
+        calls: list[dict] = []
+
+        async def fake_download_via(url, dest, route, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise __import__("downloader").SourceUnavailable(
+                    "Выбранное качество недоступно (requested format is not available)",
+                )
+            return dest / "ok.mp4"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            for url in (
+                "https://vk.com/video-77521_162222515",
+                "https://rutube.ru/video/0123456789abcdef0123456789abcdef/",
+            ):
+                calls.clear()
+                ytdlp = YtDlp("yt-dlp", ffmpeg="")
+                with patch.object(ytdlp, "_download_via", side_effect=fake_download_via):
+                    path = await ytdlp.download(url, dest, max_bytes=1024)
+                self.assertEqual(path, dest / "ok.mp4")
+                self.assertEqual([c["use_cookies"] for c in calls], [False, False])
+                self.assertEqual([c["player_client"] for c in calls], [None, None])
+                self.assertEqual(calls[1]["format_override"], "b")
+                self.assertEqual(calls[1]["mode"], "anonymous+b")
+        # Для VK/Rutube _attempts_for не перебирает YouTube-клиентов.
+        ytdlp = YtDlp("yt-dlp", ffmpeg="")
+        self.assertEqual(ytdlp._attempts_for("vk"), [(False, None)])
+        self.assertEqual(ytdlp._attempts_for("rutube"), [(False, None)])
+        args = ytdlp._download_args(
+            "https://rutube.ru/video/0123456789abcdef0123456789abcdef/",
+            Path("."), route=None, height=720, audio_only=False, section=None,
+            use_cookies=False, player_client=None,
+        )
+        self.assertNotIn("youtube:player_skip=webpage", " ".join(args))
+        self.assertNotIn("--cookies", args)
+
+    def test_error_text_is_source_aware(self) -> None:
+        ytdlp = YtDlp("yt-dlp", ffmpeg="")
+        yt_error = ytdlp._error("ERROR: Sign in to confirm you're not a bot", source="youtube")
+        vk_error = ytdlp._error("ERROR: Sign in to confirm you're not a bot", source="vk")
+        self.assertIn("YouTube", yt_error.user_message)
+        self.assertNotIn("YouTube", vk_error.user_message)
+        self.assertIn("Попробуйте", vk_error.user_message)
 
     def test_anonymous_cookies_are_skipped_and_pot_args_passed(self) -> None:
         import tempfile
@@ -398,7 +509,10 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             master.write_text(original, encoding="utf-8")
             ytdlp = YtDlp("yt-dlp", cookies=str(master), ffmpeg="")
             with patch("downloader.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_exec)):
-                await ytdlp._run("https://example.com", ["--dump-single-json"])
+                await ytdlp._run(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    ["--dump-single-json"],
+                )
 
         # Значения google.com не должны копироваться на .youtube.com:
         # у YouTube свои SID/PSID, чужие значения ломают сессию.
@@ -731,12 +845,16 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FakeApi:
-    def __init__(self, reject_images: bool = False) -> None:
+    def __init__(
+        self, reject_images: bool = False, not_ready_kinds: tuple[str, ...] = (),
+    ) -> None:
         self.sent: list[dict] = []
         self.edited: list[tuple[str, dict]] = []
         self.uploads: list[tuple[str, str]] = []
         self.answered: list[dict] = []
+        self.ready_delays: list[object] = []
         self.reject_images = reject_images
+        self.not_ready_kinds = set(not_ready_kinds)
 
     async def answer_callback(self, callback_id, **kwargs):
         self.answered.append({"callback_id": callback_id, **kwargs})
@@ -756,7 +874,12 @@ class FakeApi:
         self.uploads.append((kind, "tok"))
         return "tok"
 
-    async def send_attachment(self, kind, token, *, text="", keyboard=None, **target):
+    async def send_attachment(
+        self, kind, token, *, text="", keyboard=None, ready_delays=None, **target,
+    ):
+        self.ready_delays.append(ready_delays)
+        if kind in self.not_ready_kinds:
+            raise MaxApiError(400, {"code": "attachment.not.ready"})
         self.sent.append({
             "text": text,
             "attachments": [{"type": kind, "payload": {"token": token}}],
@@ -802,6 +925,32 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("menu|s1", payloads)
         self.assertIn("rel|s1", payloads)
         self.assertNotIn("▶️ Смотреть", [b["text"] for row in final["keyboard"] for b in row])
+
+    async def test_video_not_ready_falls_back_to_file(self) -> None:
+        api = FakeApi(not_ready_kinds=("video",))
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = VideoBot(api, FakeYtDlp(), Settings(token="t", work_dir=Path(tmp)))
+            session = Session(
+                sid="s6", url="https://youtu.be/x",
+                info=MediaInfo(url="https://youtu.be/x", title="Большой ролик"),
+                created=0.0,
+            )
+            await bot._run_job({"chat_id": 1}, "mid-6", session, height=720, audio=False)
+
+        # Видео не дождались — переотправили тот же файл документом (type=file).
+        self.assertEqual([kind for kind, _ in api.uploads], ["video", "file"])
+        files = [
+            msg for msg in api.sent
+            if msg.get("attachments") and msg["attachments"][0]["type"] == "file"
+        ]
+        self.assertEqual(len(files), 1)
+        self.assertIn("Большой ролик", files[0]["text"])
+        # Для видео ждём укороченный бюджет, для файла — стандартный.
+        self.assertEqual(api.ready_delays[0], VIDEO_READY_DELAYS)
+        self.assertIsNone(api.ready_delays[1])
+        self.assertTrue(
+            any(kwargs.get("text") == "✅ Готово" for _, kwargs in api.edited)
+        )
 
     async def test_job_keeps_progress(self) -> None:
         class ProgressYtDlp(FakeYtDlp):
@@ -1241,6 +1390,25 @@ class UiFlowTests(unittest.IsolatedAsyncioTestCase):
             for expected in ("cm|s1", "chan|s1", "cut|s1", "rel|s1", "notint|s1", "menu|s1", "home"):
                 self.assertIn(expected, payloads)
             self.assertTrue(any(b.get("type") == "link" for row in keyboard for b in row))
+
+    async def test_more_screen_hides_youtube_only_actions_for_vk(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            api = FakeApi()
+            bot = _make_bot(tmp, api)
+            info = MediaInfo(
+                url="https://vk.com/video-1_2", title="VK ролик",
+                source="vk", video_id="video-1_2",
+            )
+            session = Session(sid="v1", url=info.url, info=info, created=0.0)
+            await bot._send_more({"user_id": 5}, session)
+            keyboard = api.sent[-1]["keyboard"]
+            payloads = [b.get("payload", "") for row in keyboard for b in row]
+            for absent in ("cm|v1", "chan|v1", "rel|v1"):
+                self.assertNotIn(absent, payloads)
+            for present in ("cut|v1", "notint|v1", "menu|v1", "home"):
+                self.assertIn(present, payloads)
+            await bot._send_comments({"user_id": 5}, session)
+            self.assertIn("нет", api.sent[-1]["text"].lower())
 
     async def test_like_updates_card_and_answers_once(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

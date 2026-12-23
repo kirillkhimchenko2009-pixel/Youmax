@@ -145,7 +145,14 @@ MAX_VIDEO_MB = 240
 _SOURCE_RE = {
     "youtube": re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I),
     "vk": re.compile(r"(?:^|\.)(?:vk\.com|vk\.ru|vkvideo\.ru|vkvideo\.com)$", re.I),
+    "rutube": re.compile(r"(?:^|\.)rutube\.ru$", re.I),
 }
+# Если YouTube на IP хостинга отверг yt-dlp, не дёргаем его на каждом ролике:
+# сразу берём метаданные/поток через Invidious, пока действует пауза.
+YOUTUBE_YTDLP_COOLDOWN = 1800.0
+# Отдельный маркер: proxy=None у _base_args означает именно прямой маршрут,
+# а не «подставить self.proxy по умолчанию».
+_UNSET_PROXY = object()
 
 
 def find_ffmpeg() -> str | None:
@@ -358,6 +365,14 @@ def detect_source(url: str) -> str:
     return "other"
 
 
+def _url_source(url: str) -> str:
+    """Источник цели yt-dlp: обычная ссылка или поисковый префикс ytsearch."""
+    text = (url or "").strip()
+    if text.startswith("ytsearch"):
+        return "youtube"
+    return detect_source(text)
+
+
 def format_selector(height: int | None, audio_only: bool = False) -> str:
     """Селектор yt-dlp: сначала h264 (его MAX воспроизводит стабильнее), потом что угодно."""
     if audio_only:
@@ -405,26 +420,35 @@ class YtDlp:
         # YouTube не отдаёт микс. Ставит bot.py при создании клиента.
         self.last_fallback_error = ""
         self.search_fallback: Callable[[str], str | None] | None = None
-        # Последний успешный маршрут и время его «поверки».
-        self._good_route: str | None = None
+        # Последний успешный маршрут и время его «поверки» — отдельно для
+        # каждого источника: блокировка YouTube не должна переключать VK
+        # или Rutube на медленный WARP.
+        self._good_routes: dict[str, str | None] = {}
         self._good_route_at: float = 0.0
         # Автовыбор быстрого маршрута: замеряем скорость direct vs proxy раз в 30 минут.
         self._prefer_direct = False
         self._speed_checked_at = 0.0
-        self._direct_blocked_until = 0.0
+        self._direct_blocked: dict[str, float] = {}
         self._speed_lock = asyncio.Lock()
         # Режим последнего успешного запуска — для диагностики /debug/yt.
         self.last_mode = ""
         # Адрес Invidious, который сработал последним, и время проверки.
         self._invidious_base: str | None = None
         self._invidious_at = 0.0
+        # До какого времени YouTube через yt-dlp не пробуем (сразу Invidious).
+        self._video_blocked_until = 0.0
 
-    def _routes(self) -> list[str | None]:
+    @staticmethod
+    def _route_key(source: str) -> str:
+        return source if source in _SOURCE_RE else "other"
+
+    def _routes(self, source: str = "youtube") -> list[str | None]:
         """Маршруты по порядку: основной прокси, запасные, затем прямой доступ.
 
         YouTube блокирует IP выборочно и время от времени снимает блок, поэтому
         одного адреса мало: первый прошедший маршрут запоминаем на 10 минут,
-        чтобы не перебирать заново на каждом ролике.
+        чтобы не перебирать заново на каждом ролике. Состояние маршрутов
+        хранится отдельно по источникам.
         """
         if self.proxy and self.proxy_pool:
             routes = [self.proxy, *self.proxy_pool, None]
@@ -432,7 +456,8 @@ class YtDlp:
             routes = [self.proxy, None]
         else:
             routes = [None]
-        direct_blocked = time.monotonic() < self._direct_blocked_until
+        key = self._route_key(source)
+        direct_blocked = time.monotonic() < self._direct_blocked.get(key, 0.0)
         if self._prefer_direct and not direct_blocked:
             routes = [None, *[item for item in routes if item is not None]]
         elif direct_blocked:
@@ -441,9 +466,13 @@ class YtDlp:
         for item in routes:
             if item not in ordered:
                 ordered.append(item)
-        if self._good_route is not None and self._good_route in ordered:
-            ordered.remove(self._good_route)
-            ordered.insert(0, self._good_route)
+        if key in self._good_routes:
+            good = self._good_routes[key]
+            # Заблокированный прямой маршрут (None) не поднимаем обратно наверх.
+            blocked_direct = good is None and direct_blocked
+            if good in ordered and not blocked_direct:
+                ordered.remove(good)
+                ordered.insert(0, good)
         return ordered
 
     async def _ensure_route_pref(self) -> None:
@@ -529,28 +558,40 @@ class YtDlp:
     def _attempts(self) -> list[tuple[bool, str | None]]:
         """Порядок попыток: (использовать cookies, player_client).
 
-        Сначала анонимно клиентами yt-dlp по умолчанию (с PO Token, если
-        поднят bgutil), затем анонимно запасными клиентами, и только потом
-        cookies — да и то лишь если в них есть вход (LOGIN_INFO): анонимные
-        cookies сами провоцируют проверку «не бот».
+        Если в cookies есть вход (LOGIN_INFO), сначала пробуем их: на IP
+        хостинга анонимные клиенты почти всегда упираются в проверку «не бот»,
+        поэтому тратить на них время незачем. Без авторизованных cookies
+        остаётся анонимный клиент по умолчанию и запасные клиенты YouTube.
         """
-        attempts: list[tuple[bool, str | None]] = [(False, None)]
-        attempts += [(False, client) for client in FALLBACK_CLIENTS]
+        attempts: list[tuple[bool, str | None]] = []
         if self.cookies_authenticated():
             attempts.append((True, None))
+        attempts.append((False, None))
+        attempts += [(False, client) for client in FALLBACK_CLIENTS]
         return attempts
 
     def _fast_attempts(self) -> list[tuple[bool, str | None]]:
-        """Не больше двух быстрых анонимных вариантов + cookies.
+        """Не больше двух быстрых вариантов: cookies (если есть) + один анонимный.
 
         Перебор всех запасных player-клиентов на слабом Render Free может
-        растянуть ожидание до минут, поэтому после двух попыток сразу идём
-        к cookies (если есть вход) или к следующему маршруту/резерву.
+        растянуть ожидание до минут, поэтому после первой ошибки проверки
+        «не бот» остаётся только другой тип попытки (cookies или анонимный
+        клиент), а затем — следующий маршрут или резервный Invidious.
         """
         attempts = self._attempts()
-        anonymous = [item for item in attempts if not item[0]][:2]
         auth = [item for item in attempts if item[0]]
-        return anonymous + auth
+        anonymous = [item for item in attempts if not item[0]][:1]
+        return auth + anonymous
+
+    def _attempts_for(self, source: str) -> list[tuple[bool, str | None]]:
+        """Попытки для источника: YouTube-клиенты и cookies — только для YouTube.
+
+        VK и Rutube не знают player-клиентов YouTube, а cookies YouTube им
+        не нужны: один анонимный запуск yt-dlp на маршрут.
+        """
+        if source == "youtube":
+            return self._fast_attempts()
+        return [(False, None)]
 
     @staticmethod
     def _mode_name(use_cookies: bool, player_client: str | None) -> str:
@@ -559,10 +600,11 @@ class YtDlp:
         return "anonymous" + (f"+{player_client}" if player_client else "")
 
     def _base_args(
-        self, *, no_playlist: bool = True, proxy: str | None = None,
+        self, *, no_playlist: bool = True, proxy: str | None | object = _UNSET_PROXY,
         cookies: str | None = None, use_cookies: bool = True,
         player_client: str | None = None,
         socket_timeout: int | None = None, retries: int | None = None,
+        source: str = "youtube",
     ) -> list[str]:
         """Общие аргументы CLI.
 
@@ -572,8 +614,10 @@ class YtDlp:
 
         use_cookies=False — принудительно анонимный запуск (без файла cookies
         и без cookies из браузера). player_client — конкретный клиент YouTube
-        для запасной попытки.
+        для запасной попытки. Для не-YouTube источников (VK, Rutube, прочие)
+        аргументы YouTube (player_skip, PO Token, cookies) не добавляются.
         """
+        is_youtube = source == "youtube"
         args = [
             self.binary,
             "--ignore-config",
@@ -585,30 +629,33 @@ class YtDlp:
             str(retries if retries is not None else 2),
             "--fragment-retries",
             "5",
+        ]
+        if is_youtube:
             # На Render IP YouTube отвечает 429 на HTML-страницу watch,
             # после чего cookies считаются невалидными и включается
             # «Sign in to confirm you're not a bot». API-запросы (initial
             # data + player) при этом работают, поэтому не тянем webpage.
-            "--extractor-args",
-            "youtube:player_skip=webpage"
-            + (f";player_client={player_client}" if player_client else ""),
-        ]
-        if self.pot_plugin_dir:
-            args += ["--plugin-dirs", self.pot_plugin_dir]
-        if self.pot_url:
             args += [
                 "--extractor-args",
-                f"youtubepot-bgutilhttp:base_url={self.pot_url}",
+                "youtube:player_skip=webpage"
+                + (f";player_client={player_client}" if player_client else ""),
             ]
+            if self.pot_plugin_dir:
+                args += ["--plugin-dirs", self.pot_plugin_dir]
+            if self.pot_url:
+                args += [
+                    "--extractor-args",
+                    f"youtubepot-bgutilhttp:base_url={self.pot_url}",
+                ]
         if no_playlist:
             args.append("--no-playlist")
-        if proxy is None:
+        if proxy is _UNSET_PROXY:
             proxy = self.proxy
         if proxy:
             args += ["--proxy", proxy]
         if self.ffmpeg:
             args += ["--ffmpeg-location", self.ffmpeg]
-        if use_cookies:
+        if use_cookies and is_youtube:
             cookie_file = cookies or self.cookies
             if cookie_file:
                 args += ["--cookies", cookie_file]
@@ -620,7 +667,7 @@ class YtDlp:
 
     async def _run(
         self, url: str, extra: list[str], *, no_playlist: bool = True,
-        budget: float = 60.0,
+        budget: float = 60.0, source: str | None = None,
     ) -> bytes:
         """Запуск yt-dlp с перебором маршрутов до первого успешного.
 
@@ -629,21 +676,29 @@ class YtDlp:
         только когда не прошёл ни один маршрут, причём последнюю, самую
         содержательную. Общий бюджет времени (budget, по умолчанию 60 с)
         не даёт пользователю ждать две минуты на неудачной попытке.
+
+        source — тип источника (youtube/vk/rutube/other); для не-YouTube
+        YouTube-клиенты, cookies и PO Token не применяются.
         """
+        source = source or _url_source(url)
+        key = self._route_key(source)
+        attempts = self._attempts_for(source)
         await self._ensure_route_pref()
         deadline = time.monotonic() + budget
         last: DownloadError | None = None
-        for route in self._routes():
-            blocked_here = False
+        for route in self._routes(source):
             if time.monotonic() >= deadline:
                 break
-            for use_cookies, player_client in self._fast_attempts():
+            blocked_types: set[bool] = set()
+            for use_cookies, player_client in attempts:
+                if use_cookies in blocked_types:
+                    continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 2:
                     break
-                if blocked_here and not (use_cookies and player_client is None):
-                    continue
-                cookie_copy = self._cookie_copy() if use_cookies else None
+                cookie_copy = (
+                    self._cookie_copy() if use_cookies and source == "youtube" else None
+                )
                 mode = self._mode_name(use_cookies, player_client)
                 process = None
                 try:
@@ -652,6 +707,7 @@ class YtDlp:
                             no_playlist=no_playlist, proxy=route,
                             cookies=str(cookie_copy) if cookie_copy else None,
                             use_cookies=use_cookies, player_client=player_client,
+                            source=source,
                         ),
                         *extra,
                     ]
@@ -690,16 +746,21 @@ class YtDlp:
                     self._drop_cookie_copy(cookie_copy)
                 if process.returncode == 0:
                     self.last_mode = mode
-                    if route != self._good_route:
-                        log.info("Маршрут yt-dlp: %s", route or "прямое подключение")
-                        self._good_route = route
+                    if key not in self._good_routes or self._good_routes[key] != route:
+                        log.info(
+                            "Маршрут yt-dlp (%s): %s", source,
+                            route or "прямое подключение",
+                        )
+                        self._good_routes[key] = route
                         self._good_route_at = time.monotonic()
+                    if route is None:
+                        self._direct_blocked.pop(key, None)
                     return stdout
-                last = self._error(stderr.decode("utf-8", "replace"))
+                last = self._error(stderr.decode("utf-8", "replace"), source=source)
                 if route is None and not isinstance(last, FinalError):
                     # Прямой маршрут не прошёл (блок/сеть) — 30 минут не пробуем
                     # его первым, но внутри этого маршрута ещё успеем попробовать cookies.
-                    self._direct_blocked_until = time.monotonic() + 1800
+                    self._direct_blocked[key] = time.monotonic() + 1800
                 if isinstance(last, NetworkError):
                     # Сеть не работает на этом маршруте — другие режимы
                     # не помогут, сразу переходим к следующему адресу.
@@ -708,18 +769,28 @@ class YtDlp:
                     # Приватное видео, гео-блок и т.п. — повторять незачем.
                     raise last
                 if isinstance(last, BlockedError):
-                    blocked_here = True
-                # Проверка «не бот» или временная странность клиента —
-                # пробуем cookies (если есть) или следующий маршрут.
+                    # Проверка «не бот»: этот тип попытки (cookies/анонимный)
+                    # на данном IP уже не поможет, но другой тип (например,
+                    # авторизованные cookies) ещё стоит попробовать.
+                    blocked_types.add(use_cookies)
+                    log.info(
+                        "%s не отдал данные (%s, %s), пробую дальше",
+                        "YouTube" if source == "youtube" else "Источник",
+                        route or "прямое подключение", mode,
+                    )
+                    continue
+                # Временная странность клиента — пробуем cookies (если есть)
+                # или следующий маршрут.
                 log.info(
-                    "YouTube не отдал данные (%s, %s), пробую дальше",
+                    "%s не отдал данные (%s, %s), пробую дальше",
+                    "YouTube" if source == "youtube" else "Источник",
                     route or "прямое подключение", mode,
                 )
             if (
                 route is not None and route == self.proxy
                 and isinstance(last, BlockedError)
-                and detect_source(url) == "youtube"
-                and time.monotonic() < self._direct_blocked_until
+                and source == "youtube"
+                and time.monotonic() < self._direct_blocked.get(key, 0.0)
             ):
                 # WARP уже упёрся в проверку «не бот», а прямой адрес недавно
                 # тоже не прошёл — не тратим время, сразу к Invidious.
@@ -1236,15 +1307,38 @@ class YtDlp:
 
     async def probe(self, url: str) -> MediaInfo:
         """Метаданные без скачивания."""
+        source = detect_source(url)
+        # После недавней блокировки YouTube не тратим время на заведомо
+        # падающий yt-dlp: метаданные быстро отдаёт Invidious.
+        if (
+            source == "youtube" and youtube_id(url)
+            and time.monotonic() < self._video_blocked_until
+        ):
+            try:
+                self.last_mode = "invidious"
+                return await self._invidious_info(url)
+            except Exception as exc:  # noqa: BLE001
+                log.info(
+                    "Invidious не отдал метаданные (%s) — пробую yt-dlp",
+                    str(exc)[:120],
+                )
         try:
-            stdout = await self._run(url, ["--dump-single-json", "--skip-download", url])
-        except BlockedError:
-            if detect_source(url) != "youtube":
+            stdout = await self._run(
+                url, ["--dump-single-json", "--skip-download", url], source=source,
+            )
+        except SourceUnavailable as exc:
+            if source != "youtube" or isinstance(exc, FinalError):
                 raise
-            log.info("YouTube заблокировал IP — беру метаданные через Invidious")
-            info = await self._invidious_info(url)
+            if isinstance(exc, BlockedError):
+                self._video_blocked_until = time.monotonic() + YOUTUBE_YTDLP_COOLDOWN
+            log.info(
+                "YouTube недоступен через yt-dlp (%s) — беру метаданные через Invidious",
+                type(exc).__name__,
+            )
             self.last_mode = "invidious"
-            return info
+            return await self._invidious_info(url)
+        if source == "youtube":
+            self._video_blocked_until = 0.0
         try:
             data = json.loads(stdout.decode("utf-8", "replace"))
         except json.JSONDecodeError as exc:
@@ -1268,7 +1362,7 @@ class YtDlp:
             heights=heights,
             view_count=data.get("view_count"),
             is_live=bool(data.get("is_live") or data.get("live_status") == "is_live"),
-            source=detect_source(url),
+            source=source,
             video_id=str(data.get("id") or ""),
             webpage_url=data.get("webpage_url") or None,
             thumbnail_area=thumb_area,
@@ -1512,25 +1606,54 @@ class YtDlp:
         section — («1:30», «2:00»): качаем только этот кусок (--download-sections),
         фрагменты обычно в 10–100 раз меньше целого ролика.
         """
-        await self._ensure_route_pref()
+        source = detect_source(url)
+        key = self._route_key(source)
         dest.mkdir(parents=True, exist_ok=True)
+        # Если YouTube недавно отверг yt-dlp (проверка «не бот»), не тратим
+        # минуты на повторные попытки — сразу качаем через Invidious.
+        if (
+            source == "youtube" and youtube_id(url)
+            and time.monotonic() < self._video_blocked_until
+        ):
+            log.info("YouTube недавно блокировал yt-dlp — сразу пробую Invidious")
+            if progress:
+                progress(-1.0)
+            try:
+                path = await self._invidious_download(
+                    url, dest, height=height, max_bytes=max_bytes,
+                    audio_only=audio_only, progress=progress, section=section,
+                )
+                log.info("Скачано %s (Invidious)", path.name)
+                return path
+            except TooLarge:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.last_fallback_error = (
+                    f"{type(exc).__name__}: {getattr(exc, 'user_message', exc)} "
+                    f"| {getattr(exc, 'details', '') or str(exc)}"
+                )[:600]
+                log.info("Резервный источник не помог: %s", str(exc)[:150])
+                for leftover in dest.glob("*"):
+                    leftover.unlink(missing_ok=True)
+        await self._ensure_route_pref()
         last: DownloadError | None = None
-        for route in self._routes():
-            blocked_here = False
-            for use_cookies, player_client in self._fast_attempts():
-                # Если IP уже упёрся в «Sign in to confirm you're not a bot»,
-                # другие анонимные клиенты с того же адреса смысла не имеют —
-                # остаётся только попытка с авторизованными cookies.
-                if blocked_here and not (use_cookies and player_client is None):
+        attempts = self._attempts_for(source)
+        for route in self._routes(source):
+            blocked_types: set[bool] = set()
+            for use_cookies, player_client in attempts:
+                if use_cookies in blocked_types:
                     continue
                 mode = self._mode_name(use_cookies, player_client)
                 try:
-                    return await self._download_via(
+                    path = await self._download_via(
                         url, dest, route,
                         height=height, max_bytes=max_bytes, audio_only=audio_only,
                         progress=progress, section=section, use_cookies=use_cookies,
                         player_client=player_client, mode=mode,
                     )
+                    if source == "youtube":
+                        self._video_blocked_until = 0.0
+                    return path
                 except (BlockedError, SourceUnavailable) as exc:
                     if isinstance(exc, FinalError):
                         raise
@@ -1538,13 +1661,6 @@ class YtDlp:
                         "завис" in str(getattr(exc, "user_message", "") or "")
                         or "завис" in str(getattr(exc, "details", "") or "")
                     )
-                    if isinstance(exc, BlockedError):
-                        blocked_here = True
-                    # «Не бот» или временная странность клиента: пробуем
-                    # другой клиент/cookies на этом же маршруте, затем
-                    # следующий адрес. Но если загрузка зависла/встала на
-                    # месте — смена player-клиента не поможет, сразу к
-                    # следующему маршруту, чтобы не держать плашку 39% минутами.
                     last = exc
                     log.info(
                         "Маршрут %s не сработал (%s): %s",
@@ -1554,31 +1670,50 @@ class YtDlp:
                         leftover.unlink(missing_ok=True)
                     if route is None and not isinstance(exc, FinalError):
                         # Прямой маршрут не сработал — 30 минут сразу идём через WARP.
-                        self._direct_blocked_until = time.monotonic() + 1800
+                        self._direct_blocked[key] = time.monotonic() + 1800
                     if stalled:
+                        # Зависшую загрузку сменой клиента не спасти.
                         break
+                    if isinstance(exc, BlockedError):
+                        # На этом IP данный тип попытки уже не поможет, но
+                        # другой (авторизованные cookies или анонимный клиент)
+                        # ещё стоит проверить на том же маршруте.
+                        blocked_types.add(use_cookies)
+                        continue
                     # Как в Borodutch/VideoDownloadBot: если yt-dlp не нашёл
                     # выбранный формат, пробуем mweb с готовым форматом 18
-                    # (360p mp4 со звуком), затем best.
+                    # (360p mp4 со звуком), затем best. Для VK/Rutube —
+                    # просто лучший доступный формат без YouTube-клиентов.
+                    exc_text = f"{exc} {exc.details or ''}".lower()
                     if (
                         isinstance(exc, SourceUnavailable)
-                        and ("формат" in str(exc).lower() or "format" in (exc.details or "").lower())
+                        and ("формат" in exc_text or "format" in exc_text)
                     ):
+                        retry_client = "mweb" if source == "youtube" else None
+                        retry_format = "18/b" if source == "youtube" else "b"
+                        retry_mode = (
+                            "anonymous+mweb+18" if source == "youtube" else "anonymous+b"
+                        )
                         try:
-                            log.info("Формат недоступен — пробую mweb + 18/b")
-                            return await self._download_via(
+                            log.info("Формат недоступен — пробую %s", retry_format)
+                            path = await self._download_via(
                                 url, dest, route,
                                 height=height, max_bytes=max_bytes, audio_only=audio_only,
                                 progress=progress, section=section, use_cookies=False,
-                                player_client="mweb", mode="anonymous+mweb+18",
-                                format_override="18/b",
+                                player_client=retry_client, mode=retry_mode,
+                                format_override=retry_format,
                             )
+                            if source == "youtube":
+                                self._video_blocked_until = 0.0
+                            return path
                         except TooLarge:
                             raise
                         except (BlockedError, SourceUnavailable) as retry_exc:
                             last = retry_exc
                             for leftover in dest.glob("*"):
                                 leftover.unlink(missing_ok=True)
+                            if isinstance(retry_exc, BlockedError):
+                                break
             if (
                 route is not None and route == self.proxy
                 and isinstance(last, (BlockedError, SourceUnavailable))
@@ -1587,8 +1722,8 @@ class YtDlp:
                     or "завис" in str(getattr(last, "details", "") or "")
                     or "завис" in str(getattr(last, "user_message", "") or "")
                 )
-                and detect_source(url) == "youtube"
-                and time.monotonic() < self._direct_blocked_until
+                and source == "youtube"
+                and time.monotonic() < self._direct_blocked.get(key, 0.0)
             ):
                 # WARP уже упёрся в проверку «не бот» или завис, а прямой
                 # адрес недавно тоже не прошёл — сразу идём в Invidious.
@@ -1597,8 +1732,10 @@ class YtDlp:
         if (
             isinstance(last, SourceUnavailable)
             and not isinstance(last, FinalError)
-            and detect_source(url) == "youtube"
+            and source == "youtube"
         ):
+            if isinstance(last, BlockedError):
+                self._video_blocked_until = time.monotonic() + YOUTUBE_YTDLP_COOLDOWN
             log.info("YouTube заблокировал все клиенты — пробую Invidious")
             if progress:
                 progress(-1.0)
@@ -1634,14 +1771,17 @@ class YtDlp:
         format_override: str | None = None,
         socket_timeout: int | None = None,
         retries: int | None = None,
+        source: str | None = None,
     ) -> list[str]:
         """Аргументы одного запуска yt-dlp на скачивание."""
+        source = source or detect_source(url)
         args = [
             *self._base_args(
                 proxy=route,
                 cookies=cookies,
                 use_cookies=use_cookies, player_client=player_client,
                 socket_timeout=socket_timeout, retries=retries,
+                source=source,
             ),
             "--newline",
             "--no-part",
@@ -1655,7 +1795,7 @@ class YtDlp:
         if audio_only:
             # MP3 с названием, автором и обложкой — в плеере MAX выглядит как трек.
             args += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
-            if self.ffmpeg and detect_source(url) == "youtube":
+            if self.ffmpeg and source == "youtube":
                 args += [
                     "--embed-metadata", "--embed-thumbnail",
                     "--convert-thumbnails", "jpg",
@@ -1687,7 +1827,12 @@ class YtDlp:
         retries: int | None = None,
         format_override: str | None = None,
     ) -> Path:
-        cookie_copy = self._cookie_copy() if use_cookies else None
+        source = detect_source(url)
+        # Cookies YouTube передаём только самому YouTube: VK/Rutube в них не
+        # нуждаются, а чужой cookie-jar может только помешать.
+        cookie_copy = (
+            self._cookie_copy() if use_cookies and source == "youtube" else None
+        )
         process = None
         if progress:
             progress(-1.0)  # новая попытка — сбрасываем шкалу на плашке
@@ -1699,6 +1844,7 @@ class YtDlp:
                 cookies=str(cookie_copy) if cookie_copy else None,
                 format_override=format_override,
                 socket_timeout=socket_timeout, retries=retries,
+                source=source,
             )
             try:
                 process = await asyncio.create_subprocess_exec(
@@ -1768,7 +1914,7 @@ class YtDlp:
             self._drop_cookie_copy(cookie_copy)
 
         if code != 0:
-            raise self._error("\n".join(tail))
+            raise self._error("\n".join(tail), source=source)
 
         files = [
             item for item in dest.iterdir()
@@ -1790,6 +1936,12 @@ class YtDlp:
             (mode or self._mode_name(use_cookies, player_client))
             + ("+direct" if route is None else "+warp")
         )
+        key = self._route_key(source)
+        if key not in self._good_routes or self._good_routes[key] != route:
+            self._good_routes[key] = route
+            self._good_route_at = time.monotonic()
+        if route is None:
+            self._direct_blocked.pop(key, None)
         log.info("Скачано %s (%s), режим %s", path.name, human_size(size), self.last_mode)
         return path
 
@@ -1828,14 +1980,16 @@ class YtDlp:
         )
         return results
 
-    def _error(self, output: str) -> DownloadError:
+    def _error(self, output: str, source: str = "youtube") -> DownloadError:
         """Переводит типовые ошибки yt-dlp в понятный пользователю текст.
 
         Порядок проверок важен: приватное видео тоже просит «войти», а
         гео-блокировка часто приходит вместе с текстом про страну — поэтому
-        более конкретные случаи разбираем раньше общих.
+        более конкретные случаи разбираем раньше общих. Для VK/Rutube текст
+        не упоминает YouTube.
         """
         text = (output or "").lower()
+        youtube = source == "youtube"
         if (
             "ssl" in text and ("unexpected_eof" in text or "handshake" in text)
             or "timed out" in text
@@ -1845,14 +1999,15 @@ class YtDlp:
             or "failed to resolve" in text
         ):
             return NetworkError(
-                "YouTube временно недоступен. Попробуйте ещё раз через минуту "
-                "или откройте ролик по ссылке.",
+                ("YouTube временно недоступен. " if youtube else "Источник временно недоступен. ")
+                + "Попробуйте ещё раз через минуту или откройте ролик по ссылке.",
                 output,
             )
         if "sign in to confirm" in text or "not a bot" in text or "cookies" in text and "confirm" in text:
             return BlockedError(
-                "YouTube временно не даёт скачать этот ролик. "
-                "Попробуйте позже или откройте его по ссылке.",
+                ("YouTube временно не даёт скачать этот ролик. " if youtube
+                 else "Источник временно не даёт скачать этот ролик. ")
+                + "Попробуйте позже или откройте его по ссылке.",
                 output,
             )
         if "requested format is not available" in text:
@@ -1876,8 +2031,9 @@ class YtDlp:
             )
         if "age" in text and ("restricted" in text or "confirm your age" in text):
             return SourceUnavailable(
-                "Видео с возрастным ограничением — YouTube требует вход в аккаунт. "
-                "Откройте его по ссылке в браузере или приложении YouTube.",
+                "Видео с возрастным ограничением — источник требует вход в аккаунт. "
+                + ("Откройте его по ссылке в браузере или приложении YouTube." if youtube
+                   else "Откройте его по ссылке в браузере."),
                 output,
             )
         if (

@@ -1,4 +1,4 @@
-"""Бот для мессенджера MAX: присылает видео из YouTube и VK прямо в чат.
+"""Бот для мессенджера MAX: присылает видео из YouTube, VK и Rutube прямо в чат.
 
 Запуск:  python bot.py            # Long Polling (для разработки)
          python bot.py --webhook  # Webhook (для production)
@@ -43,7 +43,7 @@ from downloader import (
     extract_link,
     human_size,
 )
-from maxapi import MaxApiError, MaxClient
+from maxapi import VIDEO_READY_DELAYS, MaxApiError, MaxClient
 from store import Store, default_db_path
 
 from catalog import CATEGORY_TITLES, Catalog
@@ -135,7 +135,7 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.3.1-youmax"
+VERSION = "2.4.0-youmax"
 # Кэш уже скачанных файлов: повторный «Смотреть»/«Скачать» не качает заново.
 CACHE_TTL = 45 * 60.0
 CACHE_MAX_BYTES = 150 * 1024 * 1024
@@ -144,7 +144,7 @@ CACHE_DISK_RESERVE = 150 * 1024 * 1024
 
 HINT_TEXT = (
     "Не вижу ссылки 🤔\n\n"
-    "• пришлите <b>ссылку</b> — https://youtu.be/…, https://vk.com/video… — скачаю файлом\n"
+    "• пришлите <b>ссылку</b> — https://youtu.be/…, https://vk.com/video…, https://rutube.ru/video… — скачаю файлом\n"
     "• напишите <b>название</b> — найду ролики на YouTube и покажу лентой"
 )
 
@@ -1241,6 +1241,7 @@ class VideoBot:
             send_started = time.monotonic()
             await self._send_attachment_waiting(
                 target, message_id, session, attachment, keyboard,
+                path=path, audio=audio,
             )
             send_spent = time.monotonic() - send_started
             mb = size / 1024 / 1024
@@ -1315,20 +1316,26 @@ class VideoBot:
         session: Session,
         attachment: Sequence[Mapping[str, Any]],
         keyboard: Sequence[Sequence[Mapping[str, Any]]],
+        *,
+        path: Path | None = None,
+        audio: bool = False,
     ) -> None:
         """Отправить вложение, дождавшись обработки файла на стороне MAX.
 
         MAX кладёт загруженный файл в очередь обработки и на сообщение с ещё
-        не готовым вложением отвечает 400 attachment.not.ready. Раньше это
-        выглядело для пользователя как «MAX отклонил загрузку файла», хотя
-        файл загружен успешно — просто не дошёл конвейер.
+        не готовым вложением отвечает 400 attachment.not.ready. Для видео
+        ждём недолго (~30 с): если конвейер MAX не успел, переотправляем тот
+        же файл документом (type=file) — он приходит надёжно. Раньше бот ждал
+        видео ~6.5 минут и при неудаче присылал только текст без файла.
         """
         kind = attachment[0]["type"]
         token = attachment[0]["payload"]["token"]
         text = build_caption(session)
+        delays = VIDEO_READY_DELAYS if kind == "video" else None
         try:
             await self._api.send_attachment(
-                kind, token, text=text, keyboard=keyboard, **target,
+                kind, token, text=text, keyboard=keyboard,
+                ready_delays=delays, **target,
             )
             if message_id:
                 # Черновик с прогрессом больше не нужен — убираем подпись.
@@ -1338,11 +1345,41 @@ class VideoBot:
         except MaxApiError as exc:
             if exc.code != "attachment.not.ready":
                 raise
-            log.info("Файл так и не обработался, отправляю текст без вложения")
+            if path is None or kind == "file":
+                log.info("Файл так и не обработался, отправляю текст без вложения")
+            else:
+                log.info(
+                    "Вложение %s не готово за отведённое время — "
+                    "переотправляю файл документом",
+                    kind,
+                )
+                try:
+                    file_token = await self._api.upload(
+                        "file", path, _mime_for(path, audio),
+                    )
+                    await self._render(
+                        target, message_id,
+                        "📤 MAX не успел обработать вложение — отправляю файлом…",
+                    )
+                    await self._api.send_attachment(
+                        "file", file_token, text=text, keyboard=keyboard, **target,
+                    )
+                    if message_id:
+                        with contextlib.suppress(MaxApiError):
+                            await self._api.edit_message(message_id, text="✅ Готово")
+                    return
+                except MaxApiError as fallback_exc:
+                    log.warning("Отправка файлом тоже не удалась: %s", fallback_exc)
+                    await self._render(
+                        target, message_id,
+                        text + "\n\n⚠️ Файл не удалось отправить в MAX. "
+                        "Попробуйте качество ниже.",
+                        keyboard=keyboard,
+                    )
+                    return
         await self._render(
             target, message_id,
-            build_caption(session)
-            + "\n\n⚠️ Файл не успел обработаться в MAX. Попробуйте качество ниже.",
+            text + "\n\n⚠️ Файл не успел обработаться в MAX. Попробуйте качество ниже.",
             keyboard=keyboard,
         )
 
@@ -1927,20 +1964,26 @@ class VideoBot:
         await self._notify_callback(callback_id, note)
 
     async def _send_more(self, target: dict[str, int], session: Session) -> None:
+        source = session.info.source or detect_source(session.url)
+        youtube = source == "youtube"
         links: list[dict[str, Any]] = []
         url = safe_url(watch_url(session)) or safe_url(session.url)
         if url:
             links.append({"type": "link", "text": "🔗 Открыть ссылку", "url": url})
-        rows: list[list[dict[str, Any]]] = [
-            [
+        rows: list[list[dict[str, Any]]] = []
+        if youtube:
+            # Комментарии, канал и похожие есть только у YouTube; у VK/Rutube
+            # эти кнопки вели бы в пустые экраны, поэтому не показываем их.
+            rows.append([
                 {"type": "callback", "text": "💬 Комментарии", "payload": f"cm|{session.sid}"},
                 {"type": "callback", "text": "📺 Канал", "payload": f"chan|{session.sid}"},
-            ],
-            [
-                {"type": "callback", "text": "✂ Фрагмент", "payload": f"cut|{session.sid}"},
+            ])
+        second = [{"type": "callback", "text": "✂ Фрагмент", "payload": f"cut|{session.sid}"}]
+        if youtube:
+            second.append(
                 {"type": "callback", "text": "🎬 Похожие", "payload": f"rel|{session.sid}"},
-            ],
-        ]
+            )
+        rows.append(second)
         third = list(links) + [{"type": "callback", "text": "🚫 Не интересно", "payload": f"notint|{session.sid}"}]
         rows.append(third)
         playlist = playlist_link(session.url)
@@ -2287,8 +2330,12 @@ class VideoBot:
         )
 
     async def _send_comments(self, target: dict[str, int], session: Session) -> None:
-        video_id = session.info.video_id or youtube_video_id(session.url)
-        if not video_id:
+        source = session.info.source or detect_source(session.url)
+        video_id = (
+            session.info.video_id or youtube_video_id(session.url)
+            if source == "youtube" else None
+        )
+        if source != "youtube" or not video_id:
             await self._api.send_message(**target, text="💬 Для этого источника комментариев нет.")
             return
         try:
@@ -2548,8 +2595,12 @@ class VideoBot:
         edit_message_id: str | None = None,
     ) -> None:
         """«Похожие»: лента рекомендаций YouTube для текущего ролика."""
-        video_id = session.info.video_id or youtube_video_id(session.info.webpage_url or session.url)
-        if not video_id:
+        source = session.info.source or detect_source(session.url)
+        video_id = (
+            youtube_video_id(session.info.webpage_url or session.url)
+            if source == "youtube" else None
+        )
+        if source != "youtube" or not video_id:
             await self._safe_render(
                 target, edit_message_id, "Для этого источника рекомендаций нет.",
             )

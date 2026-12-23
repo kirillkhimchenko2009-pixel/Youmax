@@ -7,7 +7,8 @@
 ```
 
 - **YouTube** — youtube.com, youtu.be, Shorts, live, embed
-- **VK Видео** — vk.com/video…, vkvideo.ru
+- **VK Видео** — vk.com/video…, vk.ru/video…, vkvideo.ru, vkvideo.com
+- **Rutube** — rutube.ru/video/…, rutube.ru/live/video/…, embed
 
 ## Что умеет бот
 

@@ -27,11 +27,11 @@ CA_BUNDLE = Path(__file__).with_name("certs") / "Russian_Trusted_Root_CA.cer"
 
 # MAX обрабатывает загруженный файл асинхронно: сразу после загрузки
 # отправка может упасть с кодом attachment.not.ready. Ждём с нарастающей паузой.
-# Большие видео (100+ МБ) обрабатываются несколько минут, поэтому суммарно
-# ждём около шести минут, а не полторы, как раньше.
-READY_DELAYS: tuple[float, ...] = (
-    1, 2, 3, 5, 8, 12, 18, 25, 35, 45, 60, 75, 90,
-)
+# Для документов (file) и аудио суммарно ждём около полутора минут; видео
+# на стороне MAX часто не обрабатывается вовсе, поэтому для него ждём всего
+# ~30 секунд и затем отправляем тот же файл документом (type=file).
+READY_DELAYS: tuple[float, ...] = (1, 2, 4, 8, 15, 25, 35)
+VIDEO_READY_DELAYS: tuple[float, ...] = (1, 2, 4, 8, 15)
 
 _JSON_TOKEN_RE = re.compile(r'"token"\s*:\s*"([^"]+)"')
 _XML_TOKEN_RE = re.compile(r"<token>\s*([^<\s]+)\s*</token>", re.IGNORECASE)
@@ -390,10 +390,16 @@ class MaxClient:
         user_id: int | None = None,
         keyboard: Sequence[Sequence[Mapping[str, Any]]] | None = None,
         fmt: str = "html",
+        ready_delays: Sequence[float] | None = None,
     ) -> dict[str, Any]:
-        """Отправить вложение, дожидаясь, пока MAX обработает файл."""
+        """Отправить вложение, дожидаясь, пока MAX обработает файл.
+
+        ready_delays позволяет для конкретного типа вложения задать свой
+        бюджет ожидания (например, для file — короче, чем по умолчанию).
+        """
         last_error: MaxApiError | None = None
-        for delay in (0.0, *self._ready_delays):
+        delays = self._ready_delays if ready_delays is None else tuple(ready_delays)
+        for delay in (0.0, *delays):
             if delay:
                 await asyncio.sleep(delay)
             try:

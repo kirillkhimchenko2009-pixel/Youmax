@@ -66,7 +66,7 @@ async def run_webhook(settings: Settings) -> None:
             "keepalive": keepalive.status(),
         })
 
-    async def debug_yt(request: web.Request) -> web.Response:
+    async def debug_yt_impl(request: web.Request) -> web.Response:
         """Диагностика: подхватились ли cookies и отвечает ли YouTube.
 
         Показывает только факты (есть файл, сколько строк), но не сами cookies.
@@ -166,7 +166,9 @@ async def run_webhook(settings: Settings) -> None:
                 parsed = urlparse(upload_url)
                 raw_mb = request.query.get("mb") or "1"
                 try:
-                    size_mb = max(1, min(8, int(raw_mb)))
+                    # Не больше 2 МБ: даже диагностическая загрузка не должна
+                    # заметно съедать канал и память Render Free.
+                    size_mb = max(1, min(2, int(raw_mb)))
                 except ValueError:
                     size_mb = 1
                 work.write_bytes(b"\0" * (size_mb * 1024 * 1024))
@@ -210,12 +212,28 @@ async def run_webhook(settings: Settings) -> None:
             raw_clients = request.query.get("clients") or ""
             cache_key = (
                 probe
-                + (":" + (request.query.get("vid") or "") if probe in ("download", "clients", "inv") else "")
+                + (":" + (request.query.get("vid") or "") if probe in ("download", "clients", "inv", "invdl") else "")
                 + (":" + raw_clients if probe == "clients" else "")
             )
             entry = cache_map.get(cache_key)
-            if entry and entry[0] > time.monotonic() and request.query.get("fresh") != "1":
+            now = time.monotonic()
+            entry_valid = bool(entry and entry[0] > now)
+            if entry_valid and request.query.get("fresh") != "1":
                 return web.json_response({**info, **entry[1]})
+            if entry_valid or request.query.get("fresh") == "1":
+                stamps = getattr(debug_yt, "_fresh_at", None)
+                if stamps is None:
+                    stamps = {}
+                    debug_yt._fresh_at = stamps
+                if len(stamps) > 1000:
+                    for stamp_key, stamp in list(stamps.items()):
+                        if now - float(stamp) > 30.0:
+                            stamps.pop(stamp_key, None)
+                # fresh=1 не чаще раза в 30 с на пробу: иначе страницей можно
+                # было бы нагружать YouTube бесконечно.
+                if entry_valid and now - float(stamps.get(cache_key, 0.0)) < 30.0:
+                    return web.json_response({**info, **entry[1]})
+                stamps[cache_key] = now
             result: dict[str, object] = {"probe": probe}
             try:
                 if probe == "comments":
@@ -228,7 +246,9 @@ async def run_webhook(settings: Settings) -> None:
                         sample=items[0]["text"][:80] if items else "",
                     )
                 elif probe == "shorts":
-                    items = await asyncio.wait_for(Catalog(ytdlp).shorts("", limit=3), timeout=90)
+                    # Общий каталог бота, а не новый экземпляр на каждый запрос.
+                    catalog = bot._catalog if bot is not None else Catalog(ytdlp)
+                    items = await asyncio.wait_for(catalog.shorts("", limit=3), timeout=90)
                     result.update(
                         ok=bool(items), count=len(items),
                         titles=[item.title[:50] for item in items[:3]],
@@ -322,7 +342,14 @@ async def run_webhook(settings: Settings) -> None:
                     raw=str(getattr(exc, "details", "") or "")[-800:],
                     fallback_error=getattr(ytdlp, "last_fallback_error", ""),
                 )
-            cache_map[cache_key] = (time.monotonic() + 600, result)
+            done_at = time.monotonic()
+            if len(cache_map) >= 300:
+                for old_key, (expires, _) in list(cache_map.items()):
+                    if expires <= done_at:
+                        cache_map.pop(old_key, None)
+                while len(cache_map) >= 300 and cache_map:
+                    cache_map.pop(next(iter(cache_map)), None)
+            cache_map[cache_key] = (done_at + 600, result)
             return web.json_response({**info, **result})
         if request.query.get("check") != "1":
             return web.json_response(info)
@@ -377,6 +404,28 @@ async def run_webhook(settings: Settings) -> None:
         asyncio.get_event_loop().call_later(600, lambda: setattr(debug_yt, "_cached", None))
         return web.json_response(info)
 
+    async def debug_yt(request: web.Request) -> web.Response:
+        """Одна тяжёлая проба за раз; иначе 429.
+
+        Иначе параллельные запросы к /debug/yt?probe=... запускают несколько
+        yt-dlp и могут уронить бота на Render Free по памяти.
+        """
+        heavy = bool(request.query.get("probe") or request.query.get("check") == "1")
+        if not heavy:
+            return await debug_yt_impl(request)
+        lock = getattr(debug_yt, "_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            debug_yt._lock = lock
+        if lock.locked():
+            return web.json_response(
+                {"ok": False, "error": "diagnostic probe already running"},
+                status=429,
+                headers={"Retry-After": "5"},
+            )
+        async with lock:
+            return await debug_yt_impl(request)
+
     async def index(_: web.Request) -> web.Response:
         return web.Response(
             text="Youmax MAX Bot · "+VERSION,
@@ -421,8 +470,17 @@ async def run_webhook(settings: Settings) -> None:
             keepalive_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await keepalive_task
+        if bot is not None:
+            # Сначала останавливаем задачи бота, чтобы они не обращались к уже
+            # закрытому HTTP-клиенту MAX.
+            for task in list(bot._tasks):
+                task.cancel()
+            if bot._tasks:
+                await asyncio.gather(*bot._tasks, return_exceptions=True)
         if api is not None:
             await api.aclose()
+        if bot is not None:
+            bot._store.close()
 
     app = web.Application()
     app.router.add_post(settings.webhook_path, handle)

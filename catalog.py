@@ -45,37 +45,85 @@ class CacheEntry:
     value: Any
     expires: float
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    error: BaseException | None = None
 
 
 class Catalog:
     """Кэширующий слой над YtDlp для лент и тяжёлых запросов."""
 
-    def __init__(self, ytdlp: YtDlp, *, ttl_seconds: float = 600.0) -> None:
+    def __init__(
+        self, ytdlp: YtDlp, *, ttl_seconds: float = 600.0,
+        fail_ttl_seconds: float = 15.0, concurrency: int = 2,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> None:
         self._ytdlp = ytdlp
         self._ttl = ttl_seconds
-        # Семафор каталога: yt-dlp прожорлив, больше трёх параллельных
-        # разборов на бесплатном хостинге не выдержать.
-        self._semaphore: asyncio.Semaphore = asyncio.Semaphore(3)
+        self._fail_ttl = max(1.0, fail_ttl_seconds)
+        # Семафор каталога: yt-dlp прожорлив, на бесплатном хостинге
+        # одновременно запускаем не больше двух тяжёлых разборов.
+        # Бот может передать общий семафор, чтобы поиск/карточки/каталог
+        # вместе не запускали больше двух yt-dlp.
+        self._semaphore: asyncio.Semaphore = (
+            semaphore if semaphore is not None
+            else asyncio.Semaphore(max(1, concurrency))
+        )
         self._cache: dict[str, CacheEntry] = {}
 
     async def _cached(self, key: str, fetch: Callable[[], Awaitable[Any]]) -> Any:
         entry = self._cache.get(key)
-        if entry and entry.expires > time.monotonic():
+        now = time.monotonic()
+        if entry and entry.expires > now:
+            if entry.error is not None:
+                raise entry.error
             return entry.value
         if entry is None:
             entry = CacheEntry(value=None, expires=0.0)
             self._cache[key] = entry
+            # Кэш не должен расти бесконечно от чужих ссылок и запросов.
+            if len(self._cache) > 500:
+                for old_key, old_entry in list(self._cache.items()):
+                    if old_key != key and old_entry.expires <= now:
+                        self._cache.pop(old_key, None)
+                while len(self._cache) > 500:
+                    old_key = next(iter(self._cache))
+                    if old_key == key:
+                        break
+                    self._cache.pop(old_key, None)
         async with entry.lock:
-            # Пока ждали замка, кто-то другой мог уже наполнить кэш.
-            if entry.expires > time.monotonic():
+            # Пока ждали замка, кто-то другой мог уже наполнить кэш
+            # (в том числе неудачно — тогда 15 с не дёргаем yt-dlp снова).
+            now = time.monotonic()
+            if entry.expires > now:
+                if entry.error is not None:
+                    raise entry.error
                 return entry.value
-            async with self._semaphore:
-                value = await fetch()
+            try:
+                async with self._semaphore:
+                    value = await fetch()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                entry.error = exc
+                entry.expires = time.monotonic() + self._fail_ttl
+                raise
+            entry.error = None
             entry.value = value
             entry.expires = time.monotonic() + self._ttl
             return value
 
     # --- ленты ---------------------------------------------------------------
+
+    async def search(self, query: str, limit: int = 6, page: int = 1) -> list[MediaInfo]:
+        """Поиск по названию: один запрос на всех, кто спросил то же самое."""
+        clean = " ".join(str(query).split())[:120]
+        if not clean:
+            return []
+        key = f"search|{clean.lower()}|{limit}|{page}"
+
+        def fetch() -> Awaitable[list[MediaInfo]]:
+            return self._ytdlp.search(clean, limit=limit, page=page)
+
+        return await self._cached(key, fetch)
 
     async def trending(self, category: str = "all", limit: int = 10,
                        page: int = 1) -> list[MediaInfo]:
@@ -92,6 +140,7 @@ class Catalog:
             # Кэш с протухшим временем лучше пустой ленты: данные живы 10 минут.
             stale = self._cache.get(f"trend|{category}|{limit}|{page}")
             if stale and stale.value:
+                stale.error = None
                 stale.expires = time.monotonic() + self._ttl
                 return stale.value
             return []
@@ -158,6 +207,7 @@ class Catalog:
         except DownloadError:
             stale = self._cache.get(key)
             if stale and stale.value:
+                stale.error = None
                 stale.expires = time.monotonic() + self._ttl
                 return stale.value
             return []

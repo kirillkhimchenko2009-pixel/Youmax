@@ -108,7 +108,15 @@ class Store:
     def __init__(self, path: str | Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(path), check_same_thread=False)
+        self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
+        # Несколько записей подряд не должны ждать fsync дольше необходимого;
+        # WAL ускоряет чтения и записи в общем event loop.
+        try:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error:
+            pass
         self._db.executescript(SCHEMA)
         self._migrate()
         self._db.commit()

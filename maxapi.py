@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import os
@@ -196,16 +197,29 @@ class MaxClient:
             clean_env()
         if verify is True and transport is None:
             verify = build_verify()
+        self._proxy = _valid_proxy(proxy)
+        self._base_url = base_url
+        self._timeout = timeout
+        self._trust_env = trust_env
+        self._transport = transport
+        self._auth_headers = {"Authorization": token}
+        self._limits = httpx.Limits(max_connections=10, max_keepalive_connections=5)
         self._verify = verify is not False
+        # Сертификатный fallback может сработать одновременно у нескольких
+        # запросов: переключаем клиент один раз, а старый не закрываем, пока
+        # на нём могут быть чужие незавершённые запросы (закроем в aclose).
+        self._cert_lock = asyncio.Lock()
+        self._cert_fallback_used = False
+        self._retired_clients: list[httpx.AsyncClient] = []
         self._http = httpx.AsyncClient(
-            base_url=base_url,
-            headers={"Authorization": token},
-            timeout=timeout,
-            proxy=_valid_proxy(proxy),
+            base_url=self._base_url,
+            headers=self._auth_headers,
+            timeout=self._timeout,
+            proxy=self._proxy,
             verify=verify,
-            trust_env=trust_env,
-            transport=transport,
-            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            trust_env=self._trust_env,
+            transport=self._transport,
+            limits=self._limits,
         )
         self._ready_delays = tuple(ready_delays)
 
@@ -216,7 +230,11 @@ class MaxClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        await self._http.aclose()
+        clients = [self._http, *self._retired_clients]
+        self._retired_clients.clear()
+        for client in clients:
+            with contextlib.suppress(Exception):
+                await client.aclose()
 
     # --- низкий уровень ---------------------------------------------------
 
@@ -224,20 +242,31 @@ class MaxClient:
         try:
             response = await self._http.request(method, path, **kwargs)
         except httpx.ConnectError as exc:
-            if self._verify is not True or "CERTIFICATE_VERIFY_FAILED" not in str(exc):
+            if "CERTIFICATE_VERIFY_FAILED" not in str(exc):
                 raise
-            # Прокси/VPN с подменой сертификата: повторяем, доверяя цепочке.
-            log.warning("Сертификат MAX API не прошёл проверку — повторяю без неё")
-            self._verify = False
-            await self._http.aclose()
-            self._http = httpx.AsyncClient(
-                base_url=DEFAULT_BASE_URL,
-                headers={"Authorization": self._http.headers.get("authorization", "")},
-                timeout=self._http.timeout,
-                verify=False,
-                trust_env=True,
-                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
-            )
+            async with self._cert_lock:
+                if self._verify:
+                    # Прокси/VPN с подменой сертификата: переключаемся на
+                    # клиент без проверки цепочки и повторяем запрос.
+                    log.warning("Сертификат MAX API не прошёл проверку — повторяю без неё")
+                    old = self._http
+                    self._retired_clients.append(old)
+                    self._verify = False
+                    self._cert_fallback_used = True
+                    self._http = httpx.AsyncClient(
+                        base_url=self._base_url,
+                        headers=self._auth_headers,
+                        timeout=self._timeout,
+                        proxy=self._proxy,
+                        verify=False,
+                        trust_env=self._trust_env,
+                        transport=self._transport,
+                        limits=self._limits,
+                    )
+                elif not self._cert_fallback_used:
+                    raise
+                # Иначе другой запрос уже переключил клиент — просто повторяем
+                # на новом, не роняя параллельные запросы пользователей.
             response = await self._http.request(method, path, **kwargs)
         # 429 — запрос отклонён без обработки, его безопасно повторить.
         for attempt in range(2):

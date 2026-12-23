@@ -135,10 +135,25 @@ COVER_CAPTION_LIMIT = 1024
 PROGRESS_INTERVAL = 4.0
 PROGRESS_STEP = 20.0
 # Версия сборки — показывается в /healthz, чтобы видеть деплой нового кода.
-VERSION = "2.4.0-youmax"
+VERSION = "2.4.1-youmax"
 # Кэш уже скачанных файлов: повторный «Смотреть»/«Скачать» не качает заново.
 CACHE_TTL = 45 * 60.0
 CACHE_MAX_BYTES = 150 * 1024 * 1024
+# Сколько названий роликов помним для «Похожих» и скрытых: без предела
+# словарь рос бы всё время работы процесса на Render.
+TITLES_LIMIT = 2000
+# Сколько пользователей держим в персональных кэшах: без предела словари
+# росли бы всё время работы процесса на Render.
+PERSONAL_USERS_LIMIT = 300
+# Метаданные ссылки (карточка) кэшируем ненадолго: 10 пользователей,
+# открывших один ролик, не должны запускать 10 процессов yt-dlp.
+PROBE_CACHE_TTL = 300.0
+PROBE_CACHE_LIMIT = 300
+# Сколько обработок обновлений выполняем одновременно.
+UPDATE_CONCURRENCY = 32
+# Сколько загрузок одновременно может быть в работе (включая ожидание
+# слота): защита от лавины нажатий и сотен задач в памяти.
+MAX_ACTIVE_JOBS = 20
 # Не держим кэш, если на диске хостинга остаётся меньше этого запаса.
 CACHE_DISK_RESERVE = 150 * 1024 * 1024
 
@@ -201,6 +216,10 @@ class Settings:
     max_video_mb: int = 240
     max_audio_mb: int = 250
     concurrency: int = 2
+    upload_concurrency: int = 2
+    meta_concurrency: int = 2
+    update_concurrency: int = UPDATE_CONCURRENCY
+    max_active_jobs: int = MAX_ACTIVE_JOBS
     work_dir: Path = Path("tmp")
     ytdlp: str = "yt-dlp"
     proxy: str | None = None
@@ -225,6 +244,10 @@ class Settings:
             max_video_mb=_env_int("MAX_VIDEO_MB", 240),
             max_audio_mb=_env_int("MAX_AUDIO_MB", 250),
             concurrency=max(1, _env_int("DOWNLOAD_CONCURRENCY", 2)),
+            upload_concurrency=max(1, _env_int("UPLOAD_CONCURRENCY", 2)),
+            meta_concurrency=max(1, _env_int("META_CONCURRENCY", 2)),
+            update_concurrency=max(1, _env_int("UPDATE_CONCURRENCY", UPDATE_CONCURRENCY)),
+            max_active_jobs=max(1, _env_int("MAX_ACTIVE_JOBS", MAX_ACTIVE_JOBS)),
             work_dir=Path(_env("WORK_DIR", "tmp")),
             ytdlp=_env("YTDLP_BIN", "yt-dlp") or "yt-dlp",
             proxy=_env("YTDLP_PROXY"),
@@ -317,9 +340,20 @@ class VideoBot:
         self._titles: dict[str, str] = {}
         self._ytdlp.search_fallback = self._titles.get
         self._semaphore = asyncio.Semaphore(settings.concurrency)
+        # Загрузка в MAX и метаданные (yt-dlp probe/search) тоже ограничены:
+        # иначе 10 одновременных пользователей запустят десяток процессов и
+        # упрутся в 512 МБ / 0.1 CPU бесплатного Render.
+        self._upload_semaphore = asyncio.Semaphore(settings.upload_concurrency)
+        self._meta_semaphore = asyncio.Semaphore(settings.meta_concurrency)
+        self._update_semaphore = asyncio.Semaphore(settings.update_concurrency)
         self._tasks: set[asyncio.Task[Any]] = set()
+        # Одинаковые ссылки от разных пользователей: один скачивает, остальные
+        # ждут готовый файл в кэше вместо повторной загрузки.
+        self._inflight: dict[str, asyncio.Future[Path | None]] = {}
+        self._probe_cache: dict[str, tuple[float, MediaInfo]] = {}
+        self._probe_inflight: dict[str, asyncio.Future[tuple[MediaInfo | None, BaseException | None]]] = {}
         self._store = Store(default_db_path())
-        self._catalog = Catalog(ytdlp)
+        self._catalog = Catalog(ytdlp, semaphore=self._meta_semaphore)
         # Последняя открытая карточка на пользователя — чтобы фрагмент «1:30-2:00»,
         # присланный текстом, знал, о каком ролике речь.
         self._last_session: dict[int, str] = {}
@@ -347,6 +381,8 @@ class VideoBot:
         self._cache_enabled = (_env("CACHE_ENABLED", "1") or "1") != "0"
         self._cache_ttl = CACHE_TTL
         self._cache_max_bytes = CACHE_MAX_BYTES
+        # Файлы, которые прямо сейчас читает/отправляет задача: purge их не трогает.
+        self._cache_pins: dict[str, int] = {}
         if self._cache_enabled:
             self._cache_purge()
 
@@ -419,6 +455,23 @@ class VideoBot:
 
     def _invalidate_personal(self, user_id: int) -> None:
         self._personal_cache.pop(user_id, None)
+
+    def _trim_personal(self) -> None:
+        """Не даём персональным словарям расти с числом пользователей."""
+        for table in (
+            self._personal_cache, self._personal_seen, self._personal_turn,
+        ):
+            while len(table) > PERSONAL_USERS_LIMIT:
+                table.pop(next(iter(table)), None)
+
+    def _remember_title(self, video_id: str, title: str) -> None:
+        """Запомнить название для «Похожих», не давая словарю расти вечно."""
+        if not video_id or not title:
+            return
+        self._titles.pop(video_id, None)
+        self._titles[video_id] = title
+        while len(self._titles) > TITLES_LIMIT:
+            self._titles.pop(next(iter(self._titles)), None)
 
     async def _screen(self, target: dict[str, int], screen: str) -> None:
         """Единая навигация по кнопкам «goto|…»: Назад всегда ведёт на свой экран."""
@@ -505,28 +558,29 @@ class VideoBot:
                 return
             self._seen_updates[key] = now
         kind = update.get("update_type")
-        try:
-            if kind == "message_created":
-                await self._on_message(update.get("message") or {})
-            elif kind == "message_callback":
-                await self._on_callback(update)
-            elif kind == "bot_started":
-                user = update.get("user") or {}
-                target = {"chat_id": update["chat_id"]} if update.get("chat_id") else {"user_id": user.get("user_id")}
-                if not (target.get("chat_id") or target.get("user_id")):
-                    return
-                # Мини-приложение передаёт ссылку через ?start=<url> — сразу
-                # показываем карточку, чтобы не заставлять вставлять её руками.
-                payload = str(update.get("payload") or "").strip()
-                link = extract_link(unquote(payload)) if payload else ""
-                if link:
-                    await self._show_card(target, link)
-                else:
-                    await self._send_start(target)
-        except MaxApiError as exc:
-            log.warning("MAX API отказал: %s", exc)
-        except Exception:
-            log.exception("Не удалось обработать обновление %s", kind)
+        async with self._update_semaphore:
+            try:
+                if kind == "message_created":
+                    await self._on_message(update.get("message") or {})
+                elif kind == "message_callback":
+                    await self._on_callback(update)
+                elif kind == "bot_started":
+                    user = update.get("user") or {}
+                    target = {"chat_id": update["chat_id"]} if update.get("chat_id") else {"user_id": user.get("user_id")}
+                    if not (target.get("chat_id") or target.get("user_id")):
+                        return
+                    # Мини-приложение передаёт ссылку через ?start=<url> — сразу
+                    # показываем карточку, чтобы не заставлять вставлять её руками.
+                    payload = str(update.get("payload") or "").strip()
+                    link = extract_link(unquote(payload)) if payload else ""
+                    if link:
+                        await self._show_card(target, link)
+                    else:
+                        await self._send_start(target)
+            except MaxApiError as exc:
+                log.warning("MAX API отказал: %s", exc)
+            except Exception:
+                log.exception("Не удалось обработать обновление %s", kind)
 
     async def _on_message(self, message: Mapping[str, Any]) -> None:
         text = ((message.get("body") or {}).get("text") or "").strip()
@@ -628,7 +682,9 @@ class VideoBot:
             return
         if action == "refreshforyou":
             self._invalidate_personal(user_id)
-            self._personal_turn[user_id] = self._personal_turn.get(user_id, 0) + 1
+            turn = self._personal_turn.pop(user_id, 0)
+            self._personal_turn[user_id] = turn + 1
+            self._trim_personal()
             loading = await self._loading(target, "⏳ Обновляю ленту…")
             self._spawn(self._send_personal(target, edit_message_id=loading))
             return
@@ -919,7 +975,63 @@ class VideoBot:
         progress_id = await self._loading(target, "⏳ Загружаю информацию о ролике…")
         try:
             try:
-                info = await asyncio.wait_for(self._ytdlp.probe(link), timeout=65)
+                cached_probe = self._probe_cache.get(link)
+                if cached_probe is not None and cached_probe[0] > time.monotonic():
+                    info = cached_probe[1]
+                else:
+                    probe_future = self._probe_inflight.get(link)
+                    probe_owner = probe_future is None
+                    if probe_future is None:
+                        probe_future = asyncio.get_running_loop().create_future()
+                        self._probe_inflight[link] = probe_future
+                    if probe_owner:
+                        try:
+                            async with self._meta_semaphore:
+                                info = await asyncio.wait_for(
+                                    self._ytdlp.probe(link), timeout=65,
+                                )
+                        except asyncio.CancelledError:
+                            if not probe_future.done():
+                                probe_future.set_result(
+                                    (None, DownloadError("Загрузка карточки отменена")),
+                                )
+                            raise
+                        except BaseException as exc:
+                            if not probe_future.done():
+                                probe_future.set_result((None, exc))
+                            raise
+                        else:
+                            now = time.monotonic()
+                            if len(self._probe_cache) >= PROBE_CACHE_LIMIT:
+                                for old_key, (expires, _old) in list(
+                                    self._probe_cache.items()
+                                ):
+                                    if expires <= now:
+                                        self._probe_cache.pop(old_key, None)
+                                while len(self._probe_cache) >= PROBE_CACHE_LIMIT:
+                                    self._probe_cache.pop(
+                                        next(iter(self._probe_cache)), None,
+                                    )
+                            self._probe_cache[link] = (now + PROBE_CACHE_TTL, info)
+                            if not probe_future.done():
+                                probe_future.set_result((info, None))
+                        finally:
+                            if not probe_future.done():
+                                # Никогда не оставляем ожидающих без ответа,
+                                # даже если после probe что-то пошло не так.
+                                probe_future.set_result((
+                                    None,
+                                    DownloadError("Не удалось получить метаданные."),
+                                ))
+                            if self._probe_inflight.get(link) is probe_future:
+                                self._probe_inflight.pop(link, None)
+                    else:
+                        shared_info, shared_error = await asyncio.shield(probe_future)
+                        if shared_error is not None:
+                            raise shared_error
+                        if shared_info is None:
+                            raise DownloadError("Не удалось получить метаданные.")
+                        info = shared_info
             except asyncio.TimeoutError:
                 await self._render(
                     target, progress_id,
@@ -946,7 +1058,7 @@ class VideoBot:
                 return
             record_event("probe-ok", link, mode=getattr(self._ytdlp, "last_mode", ""))
             if info.video_id and info.title:
-                self._titles[info.video_id] = info.title
+                self._remember_title(info.video_id, info.title)
             session = self._new_session(link, info)
             user_id = target.get("user_id") or target.get("chat_id") or 0
             if user_id:
@@ -1072,12 +1184,41 @@ class VideoBot:
         safe = re.sub(r"[^A-Za-z0-9_-]", "_", key)[:80]
         return f"{safe}_{'audio' if audio else (height or 'best')}"
 
+    def _usable_cache_file(self, path: Path) -> bool:
+        try:
+            stat = path.stat()
+        except OSError:
+            return False
+        return stat.st_size > 0 and time.time() - stat.st_mtime <= self._cache_ttl
+
+    def _cache_pin(self, path: Path | None) -> None:
+        """Пометить файл занятым: purge не удалит его во время отправки."""
+        if path is None:
+            return
+        key = str(path)
+        self._cache_pins[key] = self._cache_pins.get(key, 0) + 1
+
+    def _cache_unpin(self, path: Path | None) -> None:
+        if path is None:
+            return
+        key = str(path)
+        left = self._cache_pins.get(key, 0) - 1
+        if left > 0:
+            self._cache_pins[key] = left
+        else:
+            self._cache_pins.pop(key, None)
+
+    def _cache_protected(self, path: Path, protect: Path | None) -> bool:
+        return (
+            (protect is not None and (path == protect or str(path) == str(protect)))
+            or self._cache_pins.get(str(path), 0) > 0
+        )
+
     def _cache_lookup(self, session: Session, height: int | None, audio: bool) -> Path | None:
         """Свежий готовый файл: повторная отправка без скачивания."""
         if not self._cache_enabled or not self._cache_dir.is_dir():
             return None
         base = self._cache_name(session, height, audio)
-        now = time.time()
         try:
             candidates = sorted(
                 self._cache_dir.glob(base + ".*"),
@@ -1087,11 +1228,7 @@ class VideoBot:
         except OSError:
             return None
         for path in candidates:
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            if stat.st_size > 0 and now - stat.st_mtime <= self._cache_ttl:
+            if self._usable_cache_file(path):
                 return path
         return None
 
@@ -1102,21 +1239,44 @@ class VideoBot:
         if not self._cache_enabled:
             return path
         try:
+            size = path.stat().st_size
+        except OSError:
+            return path
+        # Файл больше всего кэша кэшировать нельзя: purge удалил бы его
+        # сразу же, и отправка падала бы с FileNotFoundError. Такой файл
+        # отправим прямо из рабочей папки задачи.
+        if size <= 0 or size > self._cache_max_bytes:
+            return path
+        try:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
-            target = self._cache_dir / (
-                self._cache_name(session, height, audio) + path.suffix.lower()
-            )
+            suffix = path.suffix.lower() or ".mp4"
+            target = self._cache_dir / (self._cache_name(session, height, audio) + suffix)
             if target.exists():
-                target.unlink()
+                if self._usable_cache_file(target):
+                    # Такой же свежий файл уже в кэше — второй экземпляр лишний.
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+                    return target
+                if self._cache_protected(target, None):
+                    # Старый файл ещё читает другая задача — не трогаем его.
+                    return path
+                with contextlib.suppress(OSError):
+                    target.unlink()
+            # Сначала освобождаем место под новый файл, затем переносим.
+            self._cache_purge(protect=target)
             shutil.move(str(path), str(target))
         except OSError as exc:
             log.info("Не удалось положить файл в кэш: %s", exc)
             return path
-        self._cache_purge()
+        self._cache_purge(protect=target)
         return target
 
-    def _cache_purge(self) -> None:
-        """Убирает просроченное и лишнее, чтобы кэш не съел диск."""
+    def _cache_purge(self, protect: Path | None = None) -> None:
+        """Убирает просроченное и лишнее, чтобы кэш не съел диск.
+
+        protect и занятые (pinned) файлы не удаляются: их прямо сейчас
+        читает загрузка или отправка.
+        """
         if not self._cache_dir.is_dir():
             return
         now = time.time()
@@ -1132,7 +1292,8 @@ class VideoBot:
                 stat = item.stat()
             except OSError:
                 continue
-            if now - stat.st_mtime > self._cache_ttl:
+            expired = now - stat.st_mtime > self._cache_ttl
+            if expired and not self._cache_protected(item, protect):
                 with contextlib.suppress(OSError):
                     item.unlink()
                 continue
@@ -1143,6 +1304,8 @@ class VideoBot:
         except OSError:
             free = None
         for _, size, item in sorted(entries):
+            if self._cache_protected(item, protect):
+                continue
             over_limit = total > self._cache_max_bytes
             low_disk = free is not None and free < CACHE_DISK_RESERVE
             if not over_limit and not low_disk:
@@ -1169,6 +1332,12 @@ class VideoBot:
         upload_started = 0.0
         upload_spent = 0.0
         retry_value = "audio" if audio else str(height or "")
+        pinned: Path | None = None
+        cache_key = (
+            self._cache_name(session, height, audio)
+            if self._cache_enabled and not section else None
+        )
+        leader_future: asyncio.Future[Path | None] | None = None
         try:
             hint = ""
             if not audio and not section and height and session.info.duration:
@@ -1183,41 +1352,100 @@ class VideoBot:
             # и запоминаем его id, чтобы потом заменить на «✅ Готово».
             cached = None if section else self._cache_lookup(session, height, audio)
             download_spent = 0.0
+            path: Path | None = None
             if cached is not None:
                 # Этот ролик уже скачивали недавно — отправляем готовый файл.
+                self._cache_pin(cached)
+                pinned = cached
                 message_id = await self._safe_render(
                     target, message_id,
                     "⚡ Этот файл уже скачивали недавно — отправляю без ожидания.",
                 ) or message_id
                 path = cached
             else:
-                queued = self._semaphore.locked()
-                if queued:
-                    self._waiting += 1
-                    start_text = download_plate(label, None, queued=self._waiting) + hint
-                else:
-                    start_text = download_plate(label, None) + hint
-                message_id = await self._safe_render(target, message_id, start_text) or message_id
-                released = False
-                try:
-                    async with self._semaphore:
-                        if queued:
-                            self._waiting = max(0, self._waiting - 1)
-                            released = True
-                            await self._safe_render(
-                                target, message_id, download_plate(label, None) + hint,
+                if cache_key is not None:
+                    while path is None:
+                        existing = self._inflight.get(cache_key)
+                        if existing is not None:
+                            shared: Path | None = None
+                            if existing.done():
+                                if not existing.cancelled():
+                                    with contextlib.suppress(Exception):
+                                        shared = existing.result()
+                            else:
+                                message_id = await self._safe_render(
+                                    target, message_id,
+                                    "⏳ Этот ролик уже скачивается — дождусь готового файла и пришлю…",
+                                ) or message_id
+                                try:
+                                    shared = await asyncio.shield(existing)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:  # noqa: BLE001
+                                    shared = None
+                            if shared is not None and self._usable_cache_file(shared):
+                                self._cache_pin(shared)
+                                pinned = shared
+                                path = shared
+                                break
+                            again = self._cache_lookup(session, height, audio)
+                            if again is not None:
+                                self._cache_pin(again)
+                                pinned = again
+                                path = again
+                                break
+                            # Лидер не справился. Возвращаемся к началу цикла:
+                            # пока ждали, другой ожидающий мог уже стать
+                            # лидером — тогда дождёмся его, а не качаем все разом.
+                            if existing.done() and self._inflight.get(cache_key) is existing:
+                                self._inflight.pop(cache_key, None)
+                            continue
+                        # Лидера нет — захватываем роль лидера.
+                        leader_future = asyncio.get_running_loop().create_future()
+                        self._inflight[cache_key] = leader_future
+                        break
+                if path is None:
+                    queued = self._semaphore.locked()
+                    if queued:
+                        self._waiting += 1
+                        start_text = download_plate(label, None, queued=self._waiting) + hint
+                    else:
+                        start_text = download_plate(label, None) + hint
+                    message_id = await self._safe_render(target, message_id, start_text) or message_id
+                    released = False
+                    try:
+                        async with self._semaphore:
+                            if queued:
+                                self._waiting = max(0, self._waiting - 1)
+                                released = True
+                                await self._safe_render(
+                                    target, message_id, download_plate(label, None) + hint,
+                                )
+                            download_started = time.monotonic()
+                            path = await self._fetch(
+                                session, work, target, message_id, label,
+                                height=height, audio=audio, section=section,
                             )
-                        download_started = time.monotonic()
-                        path = await self._fetch(
-                            session, work, target, message_id, label,
-                            height=height, audio=audio, section=section,
+                            download_spent = time.monotonic() - download_started
+                    finally:
+                        if queued and not released:
+                            self._waiting = max(0, self._waiting - 1)
+                    if not section:
+                        path = self._cache_store(session, height, audio, path)
+                        self._cache_pin(path)
+                        pinned = path
+                    if leader_future is not None and cache_key is not None:
+                        # Ждущие получают файл сразу после сохранения в кэш,
+                        # не дожидаясь загрузки в MAX у лидера.
+                        shared_path = (
+                            path if path.parent == self._cache_dir else None
                         )
-                        download_spent = time.monotonic() - download_started
-                finally:
-                    if queued and not released:
-                        self._waiting = max(0, self._waiting - 1)
-                if not section:
-                    path = self._cache_store(session, height, audio, path)
+                        if not leader_future.done():
+                            with contextlib.suppress(asyncio.InvalidStateError):
+                                leader_future.set_result(shared_path)
+                        if self._inflight.get(cache_key) is leader_future:
+                            self._inflight.pop(cache_key, None)
+                        leader_future = None
             size = path.stat().st_size
             record_event(
                 "download-ok", session.url, size=size,
@@ -1231,7 +1459,8 @@ class VideoBot:
                 f"📤 Отправляю {'файлом' if too_big else 'в MAX'} · {human_size(size)}…",
             )
             upload_started = time.monotonic()
-            token = await self._api.upload(kind, path, _mime_for(path, audio))
+            async with self._upload_semaphore:
+                token = await self._api.upload(kind, path, _mime_for(path, audio))
             upload_spent = time.monotonic() - upload_started
             attachment = [{"type": kind, "payload": {"token": token, "name": path.name}}]
             keyboard = [[
@@ -1261,8 +1490,13 @@ class VideoBot:
             log.info("Файл не влез: %s", exc)
             await self._safe_render(
                 target, message_id,
-                f"😔 Файл больше {self._settings.max_video_mb} МБ — столько MAX не принимает.\n"
-                "Выберите качество ниже или откройте видео по ссылке.",
+                (
+                    f"😔 Аудио больше {self._settings.max_audio_mb} МБ — столько MAX не принимает.\n"
+                    "Попробуйте другой ролик или откройте его по ссылке."
+                    if audio else
+                    f"😔 Файл больше {self._settings.max_video_mb} МБ — столько MAX не принимает.\n"
+                    "Выберите качество ниже или откройте видео по ссылке."
+                ),
                 keyboard=[[
                     {"type": "callback", "text": "⬇ Другое качество", "payload": f"quality|{session.sid}"},
                     {"type": "link", "text": "🔗 Открыть", "url": session.url},
@@ -1307,6 +1541,13 @@ class VideoBot:
                 ]],
             )
         finally:
+            if leader_future is not None:
+                if not leader_future.done():
+                    with contextlib.suppress(asyncio.InvalidStateError):
+                        leader_future.set_result(None)
+                if cache_key is not None and self._inflight.get(cache_key) is leader_future:
+                    self._inflight.pop(cache_key, None)
+            self._cache_unpin(pinned)
             shutil.rmtree(work, ignore_errors=True)
 
     async def _send_attachment_waiting(
@@ -1354,9 +1595,10 @@ class VideoBot:
                     kind,
                 )
                 try:
-                    file_token = await self._api.upload(
-                        "file", path, _mime_for(path, audio),
-                    )
+                    async with self._upload_semaphore:
+                        file_token = await self._api.upload(
+                            "file", path, _mime_for(path, audio),
+                        )
                     await self._render(
                         target, message_id,
                         "📤 MAX не успел обработать вложение — отправляю файлом…",
@@ -1424,23 +1666,12 @@ class VideoBot:
 
         # Видео сверх лимита больше не ошибка — оно уйдёт файлом. Поэтому
         # намеренно не пересобираем в меньшем качестве: качаем то, что просили.
-        attempts: list[int | None] = [height]
-        if audio:
-            # Аудио уходит только аудио-вложением, лимит жёсткий.
-            attempts = [attempt for attempt in attempts if True]
+        # Аудио сверх лимита бросает TooLarge — его обрабатывает _run_job.
         progress = self._progress_reporter(target, message_id, label)
-        for attempt in attempts:
-            self._clear(work)
-            try:
-                return await self._ytdlp.download(
-                    session.url, work, height=attempt, max_bytes=max_bytes,
-                    audio_only=audio, progress=progress, section=section,
-                )
-            except TooLarge as exc:
-                log.info("Аудио не влезло при %sp: %s — пробую ниже", attempt, exc)
-                if attempt is None:
-                    raise
-        raise DownloadError("Не удалось скачать видео.")
+        return await self._ytdlp.download(
+            session.url, work, height=height, max_bytes=max_bytes,
+            audio_only=audio, progress=progress, section=section,
+        )
 
     async def _on_fragment(self, target: dict[str, int], start: str, end: str) -> None:
         """«1:30-2:00» → кусок последнего открытого ролика."""
@@ -1582,6 +1813,10 @@ class VideoBot:
         """Запустить загрузку, если такая же уже не идёт. False — уже занято."""
         if key in self._active_jobs:
             return False
+        # Общий предел активных загрузок: при лавине задач не копим сотни
+        # файлов на диске и не выбиваем 512 МБ Render.
+        if len(self._active_jobs) >= self._settings.max_active_jobs:
+            return False
         # Занимаем ключ синхронно, до создания задачи, чтобы два быстрых
         # нажатия подряд не запустили две загрузки.
         self._active_jobs.add(key)
@@ -1601,7 +1836,22 @@ class VideoBot:
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _done(finished: asyncio.Task[Any]) -> None:
+            self._tasks.discard(finished)
+            if finished.cancelled():
+                return
+            try:
+                error = finished.exception()
+            except asyncio.CancelledError:
+                return
+            if error is not None and not isinstance(error, DownloadError):
+                log.error(
+                    "Фоновая задача завершилась с ошибкой: %s",
+                    error, exc_info=error,
+                )
+
+        task.add_done_callback(_done)
 
     @staticmethod
     def _clear(directory: Path) -> None:
@@ -1620,6 +1870,7 @@ class VideoBot:
         state: dict[str, Any] = {
             "percent": -1.0, "at": 0.0, "message_id": message_id, "attempt": 0,
             "started": time.monotonic(), "total": 0, "speed": 0.0, "eta": 0,
+            "lock": asyncio.Lock(),
         }
 
         def plate(
@@ -1690,15 +1941,20 @@ class VideoBot:
         self, target: dict[str, int], state: dict[str, Any], text: str,
     ) -> None:
         """Правит плашку прогресса на месте, а не плодит сообщения."""
-        if state["message_id"]:
-            try:
-                await self._api.edit_message(state["message_id"], text=text)
-                return
-            except MaxApiError as exc:
-                log.debug("Прогресс не обновился: %s", exc)
-                return
-        message = await self._api.send_message(**target, text=text)
-        state["message_id"] = message.get("body", {}).get("mid") if isinstance(message, dict) else None
+        lock = state.get("lock")
+        if lock is None:
+            lock = asyncio.Lock()
+            state["lock"] = lock
+        async with lock:
+            if state["message_id"]:
+                try:
+                    await self._api.edit_message(state["message_id"], text=text)
+                    return
+                except MaxApiError as exc:
+                    log.debug("Прогресс не обновился: %s", exc)
+                    return
+            message = await self._api.send_message(**target, text=text)
+            state["message_id"] = message.get("body", {}).get("mid") if isinstance(message, dict) else None
 
     async def _render(
         self,
@@ -2404,6 +2660,7 @@ class VideoBot:
         if cached and cached[0] > time.monotonic():
             return cached[1], cached[2]
         seen_list = self._personal_seen.setdefault(user_id, [])
+        self._trim_personal()
         seen = set(seen_list)
         variation = self._personal_turn.get(user_id, 0)
         items, reasons = await collect_personal(
@@ -2422,9 +2679,11 @@ class VideoBot:
             if key and key not in seen_list:
                 seen_list.append(key)
         del seen_list[:-200]
+        self._personal_cache.pop(user_id, None)
         self._personal_cache[user_id] = (
             time.monotonic() + PERSONAL_TTL, items, reasons,
         )
+        self._trim_personal()
         return items, reasons
 
     async def _send_personal(
@@ -2529,7 +2788,7 @@ class VideoBot:
             self._sessions[key] = Session(sid=key, url=item.url, info=item, created=now)
             self._parents[key] = f"feed|{feed_id}"
             if item.video_id and item.title:
-                self._titles[item.video_id] = item.title
+                self._remember_title(item.video_id, item.title)
 
         lines = [context.title, ""]
         for index, item in enumerate(items, start=1):
@@ -2653,7 +2912,7 @@ class VideoBot:
             if user_id:
                 self._remember(user_id, "search", query=query)
             try:
-                items = await self._ytdlp.search(query, limit=FEED_PAGE_SIZE)
+                items = await self._catalog.search(query, limit=FEED_PAGE_SIZE)
             except DownloadError as exc:
                 log.info("Поиск не удался: %s", exc.details or exc)
                 await self._safe_render(
@@ -2692,9 +2951,20 @@ class VideoBot:
         expired = [sid for sid, item in self._sessions.items() if now - item.created > SESSION_TTL]
         for sid in expired:
             self._sessions.pop(sid, None)
+            self._parents.pop(sid, None)
         while len(self._sessions) > SESSION_LIMIT:
             oldest = min(self._sessions.values(), key=lambda item: item.created)
             self._sessions.pop(oldest.sid, None)
+            self._parents.pop(oldest.sid, None)
+        # Ссылки «Назад» и последняя карточка не должны переживать сессии.
+        if len(self._parents) > len(self._sessions):
+            self._parents = {
+                sid: parent for sid, parent in self._parents.items() if sid in self._sessions
+            }
+        if len(self._last_session) > 500:
+            self._last_session = {
+                uid: sid for uid, sid in self._last_session.items() if sid in self._sessions
+            }
 
     # --- цикл Long Polling -------------------------------------------------
 

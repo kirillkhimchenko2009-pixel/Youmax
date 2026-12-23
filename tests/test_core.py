@@ -1155,6 +1155,10 @@ class FakeCatalog:
         self.channel_items = channel_items or {}
         self.calls: list[tuple] = []
 
+    async def search(self, query, limit=6, page=1):
+        self.calls.append(("search", query, limit, page))
+        return []
+
     async def trending(self, category="all", limit=10, page=1):
         self.calls.append(("trending", category, limit, page))
         return list(self.trending_items)
@@ -2203,6 +2207,398 @@ class UpgradeTests(unittest.IsolatedAsyncioTestCase):
             for row in api.edited[-1][1]["keyboard"] for b in row
         ]
         self.assertIn("retry|s7|720", payloads)
+
+
+class StabilityUnderLoadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_file_bigger_than_cache_limit_is_sent_not_deleted(self) -> None:
+        class BigFileYtDlp(FakeYtDlp):
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
+                path = Path(dest) / "big.mp4"
+                path.write_bytes(b"x" * 256)
+                return path
+
+        api = FakeApi()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api, ytdlp=BigFileYtDlp())
+            bot._cache_max_bytes = 128
+            session = Session(
+                sid="big", url="https://youtu.be/big",
+                info=MediaInfo(url="https://youtu.be/big", title="Большой", video_id="big"),
+                created=0.0,
+            )
+            await bot._run_job({"chat_id": 1}, "mid-big", session, height=720, audio=False)
+            cached_files = list(bot._cache_dir.glob("*")) if bot._cache_dir.exists() else []
+            self.assertEqual(cached_files, [])
+
+        self.assertEqual([kind for kind, _ in api.uploads], ["video"])
+        self.assertFalse(any(
+            "Что-то пошло не так" in (kwargs.get("text") or "")
+            for _, kwargs in api.edited
+        ))
+
+    async def test_pinned_cache_file_survives_purge(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, FakeApi())
+            bot._cache_dir.mkdir(parents=True, exist_ok=True)
+            path = bot._cache_dir / "pinned_720.mp4"
+            path.write_bytes(b"x" * 64)
+            bot._cache_max_bytes = 1
+            bot._cache_pin(path)
+            try:
+                bot._cache_purge()
+                self.assertTrue(path.exists())
+            finally:
+                bot._cache_unpin(path)
+            bot._cache_purge()
+            self.assertFalse(path.exists())
+
+    async def test_ten_users_same_video_download_once_and_upload_bounded(self) -> None:
+        class SlowCountingYtDlp(FakeYtDlp):
+            def __init__(self) -> None:
+                self.downloads = 0
+
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
+                self.downloads += 1
+                await asyncio.sleep(0.03)
+                return await super().download(
+                    url, dest, height=height, max_bytes=max_bytes,
+                    audio_only=audio_only, progress=progress, section=section,
+                )
+
+        class CountingApi(FakeApi):
+            def __init__(self) -> None:
+                super().__init__()
+                self.active_uploads = 0
+                self.max_uploads = 0
+
+            async def upload(self, kind, path, mime):
+                self.active_uploads += 1
+                self.max_uploads = max(self.max_uploads, self.active_uploads)
+                await asyncio.sleep(0.02)
+                try:
+                    return await super().upload(kind, path, mime)
+                finally:
+                    self.active_uploads -= 1
+
+        api = CountingApi()
+        ytdlp = SlowCountingYtDlp()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api, ytdlp=ytdlp)
+            session = Session(
+                sid="same", url="https://youtu.be/same",
+                info=MediaInfo(url="https://youtu.be/same", title="Общий", video_id="same"),
+                created=0.0,
+            )
+            await asyncio.gather(*(
+                bot._run_job({"chat_id": user}, f"mid-{user}", session, height=720, audio=False)
+                for user in range(1, 11)
+            ))
+
+        self.assertEqual(ytdlp.downloads, 1)
+        self.assertEqual(len(api.uploads), 10)
+        self.assertLessEqual(api.max_uploads, 2)
+        self.assertEqual(
+            sum(1 for msg in api.sent if msg.get("attachments")), 10,
+        )
+        self.assertFalse(any(
+            "Что-то пошло не так" in (kwargs.get("text") or "")
+            for _, kwargs in api.edited
+        ))
+
+    async def test_audio_too_large_shows_audio_error(self) -> None:
+        class AudioTooBigYtDlp(FakeYtDlp):
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
+                raise TooLarge(300 * 1024 * 1024, 250 * 1024 * 1024, kind="аудио")
+
+        api = FakeApi()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api, ytdlp=AudioTooBigYtDlp())
+            session = Session(
+                sid="aud", url="https://youtu.be/aud",
+                info=MediaInfo(url="https://youtu.be/aud", title="Аудио", video_id="aud"),
+                created=0.0,
+            )
+            await bot._run_job({"chat_id": 1}, "mid-aud", session, height=None, audio=True)
+        final_text = api.edited[-1][1]["text"]
+        self.assertIn("Аудио больше", final_text)
+        self.assertNotIn("Не удалось скачать видео", final_text)
+        self.assertEqual(api.uploads, [])
+
+    async def test_progress_renders_one_plate_under_race(self) -> None:
+        class SlowSendApi(FakeApi):
+            async def send_message(self, **kwargs):
+                await asyncio.sleep(0.02)
+                return await super().send_message(**kwargs)
+
+        api = SlowSendApi()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api)
+            reporter = bot._progress_reporter({"chat_id": 1}, None, "720p")
+            reporter(50.0)
+            reporter(-1.0)
+            reporter(-1.0)
+            pending = list(bot._tasks)
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        progress_messages = [
+            msg for msg in api.sent if "Скачиваю" in (msg.get("text") or "")
+        ]
+        self.assertEqual(len(progress_messages), 1)
+        self.assertGreaterEqual(len(api.edited), 1)
+
+    async def test_catalog_negative_cache_prevents_stampede(self) -> None:
+        ytdlp = YtDlp("yt-dlp")
+        catalog = Catalog(ytdlp, ttl_seconds=60, fail_ttl_seconds=15)
+        calls = {"n": 0}
+
+        async def fail(query, limit=6, page=1):
+            calls["n"] += 1
+            await asyncio.sleep(0.01)
+            raise DownloadError("нет сети")
+
+        with patch.object(ytdlp, "search", side_effect=fail):
+            results = await asyncio.gather(*(
+                catalog.trending("all", limit=5) for _ in range(10)
+            ))
+            again = await catalog.trending("all", limit=5)
+        self.assertEqual(calls["n"], 1)
+        self.assertTrue(all(result == [] for result in [*results, again]))
+
+        # После короткой паузы ошибка не залипла — источник пробуем снова.
+        entry = catalog._cache["trend|all|5|1"]
+        entry.expires = 0.0
+
+        async def ok(query, limit=6, page=1):
+            return [MediaInfo(url="https://youtu.be/ok", title="Снова", video_id="ok")]
+
+        with patch.object(ytdlp, "search", side_effect=ok):
+            recovered = await catalog.trending("all", limit=5)
+        self.assertEqual([item.title for item in recovered], ["Снова"])
+
+    async def test_ten_users_same_link_probe_once(self) -> None:
+        class SlowProbe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def probe(self, url):
+                self.calls += 1
+                await asyncio.sleep(0.03)
+                return MediaInfo(
+                    url=url, title="Общий ролик", video_id="same", heights=[720],
+                )
+
+        api = FakeApi()
+        probe = SlowProbe()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api, ytdlp=probe)
+            await asyncio.gather(*(
+                bot._show_card({"chat_id": user}, "https://youtu.be/same")
+                for user in range(1, 11)
+            ))
+            sessions = len(bot._sessions)
+        self.assertEqual(probe.calls, 1)
+        self.assertEqual(sessions, 10)
+
+    async def test_active_jobs_are_bounded(self) -> None:
+        api = FakeApi()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api)
+            bot._settings = Settings(token="t", work_dir=Path(tmp), max_active_jobs=1)
+            bot._active_jobs.add((99, "other", "video"))
+            session = Session(
+                sid="cap", url="https://youtu.be/cap",
+                info=MediaInfo(url="https://youtu.be/cap", title="Предел", video_id="cap"),
+                created=0.0,
+            )
+            launched = bot._launch_job(
+                (1, "cap", "video"), {"chat_id": 1}, "mid-cap", session,
+                height=720, audio=False,
+            )
+            self.assertFalse(launched)
+            self.assertFalse(bot._tasks)
+
+    async def test_gc_cleans_parents_and_titles_bounded(self) -> None:
+        import time
+        import bot as bot_module
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, FakeApi())
+            now = time.time()
+            bot._sessions["old"] = Session(
+                sid="old", url="https://youtu.be/x",
+                info=MediaInfo(url="https://youtu.be/x", title="Старое"),
+                created=now - 10 * 3600,
+            )
+            bot._parents["old"] = "feed|x"
+            bot._gc(now)
+            self.assertNotIn("old", bot._sessions)
+            self.assertNotIn("old", bot._parents)
+
+            for index in range(bot_module.TITLES_LIMIT + 20):
+                bot._remember_title(f"v{index}", f"Название {index}")
+            self.assertEqual(len(bot._titles), bot_module.TITLES_LIMIT)
+            self.assertIn(f"v{bot_module.TITLES_LIMIT + 19}", bot._titles)
+            self.assertNotIn("v0", bot._titles)
+
+    async def test_waiters_do_not_stampede_after_leader_failure(self) -> None:
+        class FlakyYtDlp(FakeYtDlp):
+            def __init__(self) -> None:
+                self.downloads = 0
+                self.active = 0
+                self.max_active = 0
+
+            async def download(self, url, dest, *, height, max_bytes, audio_only, progress, section=None):
+                self.downloads += 1
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                try:
+                    await asyncio.sleep(0.02)
+                    if self.downloads == 1:
+                        raise DownloadError("источник временно недоступен")
+                    path = Path(dest) / "video.mp4"
+                    path.write_bytes(b"x" * 128)
+                    return path
+                finally:
+                    self.active -= 1
+
+        api = FakeApi()
+        ytdlp = FlakyYtDlp()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api, ytdlp=ytdlp)
+            session = Session(
+                sid="flaky", url="https://youtu.be/flaky",
+                info=MediaInfo(url="https://youtu.be/flaky", title="Сбой", video_id="flaky"),
+                created=0.0,
+            )
+            await asyncio.gather(*(
+                bot._run_job({"chat_id": user}, f"mid-{user}", session, height=720, audio=False)
+                for user in range(1, 11)
+            ))
+            self.assertEqual(bot._inflight, {})
+            self.assertEqual(bot._cache_pins, {})
+        # Первый лидер упал, но остальные не бросились качать все разом:
+        # один новый лидер повторил загрузку и отдал файл остальным.
+        self.assertEqual(ytdlp.downloads, 2)
+        self.assertEqual(ytdlp.max_active, 1)
+        self.assertEqual(sum(1 for msg in api.sent if msg.get("attachments")), 9)
+        self.assertFalse(any(
+            "Что-то пошло не так" in (kwargs.get("text") or "")
+            for _, kwargs in api.edited
+        ))
+
+    async def test_probe_failure_releases_all_waiters(self) -> None:
+        class FailingProbe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def probe(self, url):
+                self.calls += 1
+                await asyncio.sleep(0.02)
+                raise DownloadError("источник недоступен")
+
+        api = FakeApi()
+        probe = FailingProbe()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api, ytdlp=probe)
+            await asyncio.wait_for(asyncio.gather(*(
+                bot._show_card({"chat_id": user}, "https://youtu.be/same")
+                for user in range(1, 11)
+            )), timeout=5)
+            self.assertEqual(bot._probe_inflight, {})
+            self.assertEqual(bot._sessions, {})
+            self.assertEqual(len(api.sent), 10)  # плашки «Загружаю…»
+            self.assertEqual(len(api.edited), 10)  # все заменены на ошибку
+            self.assertTrue(all(
+                "источник недоступен" in kwargs.get("text", "")
+                for _, kwargs in api.edited
+            ))
+        self.assertEqual(probe.calls, 1)
+
+    async def test_ten_users_same_search_query_one_ytdlp_call(self) -> None:
+        class SlowSearchYtDlp(FakeYtDlp):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def search(self, query, limit=6, page=1):
+                self.calls += 1
+                await asyncio.sleep(0.03)
+                return [MediaInfo(
+                    url="https://youtu.be/s1", title=f"Результат: {query}",
+                    video_id="s1", uploader="Канал",
+                )]
+
+        api = FakeApi()
+        ytdlp = SlowSearchYtDlp()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, api, ytdlp=ytdlp)
+            await asyncio.gather(*(
+                bot._search({"chat_id": user}, "котики")
+                for user in range(1, 11)
+            ))
+            self.assertEqual(bot._pending_searches, set())
+        self.assertEqual(ytdlp.calls, 1)
+        self.assertEqual(len(api.edited), 10)
+        self.assertTrue(all(
+            "Результаты" in kwargs.get("text", "")
+            for _, kwargs in api.edited
+        ))
+
+    async def test_personal_caches_are_bounded(self) -> None:
+        import bot as bot_module
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            bot = _make_bot(tmp, FakeApi())
+            limit = bot_module.PERSONAL_USERS_LIMIT
+            for user in range(limit + 10):
+                bot._personal_cache[user] = (0.0, [], [])
+                bot._personal_seen[user] = ["x"]
+                bot._personal_turn[user] = user
+            bot._trim_personal()
+            self.assertEqual(len(bot._personal_cache), limit)
+            self.assertEqual(len(bot._personal_seen), limit)
+            self.assertEqual(len(bot._personal_turn), limit)
+            self.assertNotIn(0, bot._personal_cache)
+            self.assertIn(limit + 9, bot._personal_turn)
+
+            # «Обновить» увеличивает номер варианта, а не сбрасывает его в 1.
+            bot._personal_turn[5] = 4
+            spawned: list[object] = []
+            bot._spawn = lambda coro: (spawned.append(coro), coro.close())  # type: ignore[method-assign]
+            await bot._on_callback({
+                "callback": {"payload": "refreshforyou", "callback_id": "cb-refresh"},
+                "message": {"body": {"mid": "m1"}, "recipient": {"user_id": 5}},
+            })
+            self.assertEqual(bot._personal_turn[5], 5)
+            self.assertEqual(len(spawned), 1)
+
+    async def test_cert_fallback_keeps_concurrent_requests_alive(self) -> None:
+        calls = 0
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                await asyncio.sleep(0.01)
+                raise httpx.ConnectError("CERTIFICATE_VERIFY_FAILED", request=request)
+            return httpx.Response(200, json={"message": {"body": {"mid": "ok"}}})
+
+        client = MaxClient(
+            "token", "https://custom.example", timeout=42.0,
+            transport=httpx.MockTransport(handler), ready_delays=(0,),
+        )
+        try:
+            first, second = await asyncio.gather(
+                client.send_message(chat_id=1, text="1"),
+                client.send_message(chat_id=2, text="2"),
+            )
+            self.assertFalse(client._verify)
+            self.assertEqual(len(client._retired_clients), 1)
+            self.assertEqual(client._base_url, "https://custom.example")
+            self.assertEqual(client._timeout, 42.0)
+        finally:
+            await client.aclose()
+        self.assertEqual(first["body"]["mid"], "ok")
+        self.assertEqual(second["body"]["mid"], "ok")
 
 
 if __name__ == "__main__":

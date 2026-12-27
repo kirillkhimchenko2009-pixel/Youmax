@@ -376,7 +376,7 @@ def _url_source(url: str) -> str:
 def format_selector(height: int | None, audio_only: bool = False) -> str:
     """Селектор yt-dlp: сначала h264 (его MAX воспроизводит стабильнее), потом что угодно."""
     if audio_only:
-        return "bestaudio/best"
+        return "bestaudio[language=ru]/best"
     if height:
         # Если есть готовый progressive-файл ровно в нужном качестве (например,
         # 720p mp4 со звуком), берём его: не нужно качать два потока и склеивать.

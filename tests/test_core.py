@@ -534,7 +534,7 @@ class FormatTests(unittest.TestCase):
         selector = format_selector(720)
         self.assertIn("vcodec^=avc1", selector)
         self.assertIn("height<=720", selector)
-        self.assertEqual(format_selector(None, audio_only=True), "bestaudio/best")
+        self.assertEqual(format_selector(None, audio_only=True), "bestaudio[language=ru]/best")
 
     def test_pick_heights(self) -> None:
         self.assertEqual(pick_heights([1080, 720, 360, 144]), [1080, 720, 360])

@@ -374,18 +374,33 @@ def _url_source(url: str) -> str:
 
 
 def format_selector(height: int | None, audio_only: bool = False) -> str:
-    """Селектор yt-dlp: сначала h264 (его MAX воспроизводит стабильнее), потом что угодно."""
+    """Селектор yt-dlp: сначала h264 (его MAX воспроизводит стабильнее), потом что угодно.
+
+    Для видео и аудио предпочитаем русскоязычную дорожку (language=ru),
+    если её нет — откатываемся к прежнему выбору без языкового фильтра.
+    """
     if audio_only:
-        return "bestaudio[language=ru]/best"
+        return "bestaudio[language^=ru]/best"
     if height:
-        # Если есть готовый progressive-файл ровно в нужном качестве (например,
-        # 720p mp4 со звуком), берём его: не нужно качать два потока и склеивать.
+        # Если есть русская дорожка — берём видео + её (или готовый mp4 с ней).
+        # Иначе — прежняя логика: progressive mp4 ровно в нужном качестве,
+        # затем h264 + аудио, затем что угодно.
         return (
+            f"bv*[height<={height}][vcodec^=avc1]+ba[language^=ru][ext=m4a]/"
+            f"bv*[height<={height}][vcodec^=avc1]+ba[language^=ru]/"
+            f"bv*[height<={height}]+ba[language^=ru]/"
+            f"b[height={height}][ext=mp4][language^=ru]/"
             f"b[height={height}][ext=mp4]/"
             f"bv*[height<={height}][vcodec^=avc1]+ba[ext=m4a]/"
             f"bv*[height<={height}]+ba/b[height<={height}]/b"
         )
-    return "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b"
+    return (
+        "bv*[vcodec^=avc1]+ba[language^=ru][ext=m4a]/"
+        "bv*[vcodec^=avc1]+ba[language^=ru]/"
+        "bv*+ba[language^=ru]/"
+        "b[language^=ru]/"
+        "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b"
+    )
 
 
 class YtDlp:
@@ -964,9 +979,22 @@ class YtDlp:
         adaptive = [f for f in (data.get("adaptiveFormats") or []) if f.get("url")]
         muxed = [f for f in (data.get("formatStreams") or []) if f.get("url")]
 
+        def audio_lang(item: dict) -> str:
+            return str(
+                item.get("language") or item.get("audioTrack")
+                or item.get("audio_track") or "",
+            ).strip().lower()
+
+        def is_ru_audio(item: dict) -> bool:
+            return audio_lang(item).startswith("ru")
+
         def audio_rank(item: dict) -> tuple:
             typ = str(item.get("type") or "")
-            return (1 if typ.startswith("audio/mp4") else 0, int(item.get("bitrate") or 0))
+            return (
+                1 if is_ru_audio(item) else 0,
+                1 if typ.startswith("audio/mp4") else 0,
+                int(item.get("bitrate") or 0),
+            )
 
         audios = [f for f in adaptive if str(f.get("type") or "").startswith("audio/")]
         best_audio = max(audios, key=audio_rank) if audios else None
@@ -974,8 +1002,13 @@ class YtDlp:
             return {"audio": best_audio} if best_audio else {}
         # Для видео со звуком берём самый лёгкий mp4-audio (обычно itag 139,
         # ~53 кбит/с): экономит десятки мегабайт и минуты на медленном WARP.
+        # Русскую дорожку предпочитаем, если она есть.
         compact_audio = min(
-            audios, key=lambda f: (0 if str(f.get("type") or "").startswith("audio/mp4") else 1, int(f.get("bitrate") or 0)),
+            audios, key=lambda f: (
+                0 if is_ru_audio(f) else 1,
+                0 if str(f.get("type") or "").startswith("audio/mp4") else 1,
+                int(f.get("bitrate") or 0),
+            ),
         ) if audios else None
 
         def video_rank(item: dict) -> tuple:

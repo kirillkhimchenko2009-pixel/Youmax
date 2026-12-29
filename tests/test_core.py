@@ -224,6 +224,19 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         }
         bare_picked = YtDlp._pick_invidious_formats(bare, 240, False)
         self.assertEqual(bare_picked["video"]["url"], "v240")
+        # Русская аудиодорожка важнее битрейта и кодека.
+        dubbed = {
+            "adaptiveFormats": [
+                {"type": 'video/mp4; codecs="avc1.640028"', "qualityLabel": "720p", "bitrate": "2000", "url": "v720"},
+                {"type": 'audio/mp4; codecs="mp4a.40.2"', "bitrate": "128", "language": "en", "url": "a_en"},
+                {"type": 'audio/webm; codecs="opus"', "bitrate": "160", "language": "ru", "url": "a_ru"},
+            ],
+        }
+        dubbed_picked = YtDlp._pick_invidious_formats(dubbed, 720, False)
+        self.assertEqual(dubbed_picked["audio"]["url"], "a_ru")
+        self.assertEqual(
+            YtDlp._pick_invidious_formats(dubbed, None, True)["audio"]["url"], "a_ru",
+        )
 
     def test_ffmpeg_location_is_passed_to_ytdlp(self) -> None:
         ytdlp = YtDlp("yt-dlp", ffmpeg="/usr/bin/ffmpeg")
@@ -534,7 +547,13 @@ class FormatTests(unittest.TestCase):
         selector = format_selector(720)
         self.assertIn("vcodec^=avc1", selector)
         self.assertIn("height<=720", selector)
-        self.assertEqual(format_selector(None, audio_only=True), "bestaudio[language=ru]/best")
+        self.assertIn("language^=ru", selector)
+        self.assertLess(
+            selector.index("language^=ru"), selector.index("b[height=720][ext=mp4]/"),
+        )
+        self.assertEqual(
+            format_selector(None, audio_only=True), "bestaudio[language^=ru]/best",
+        )
 
     def test_pick_heights(self) -> None:
         self.assertEqual(pick_heights([1080, 720, 360, 144]), [1080, 720, 360])
